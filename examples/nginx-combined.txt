@@ -1,0 +1,2 @@
+192.0.2.10 - - [10/Nov/2026:09:05:01 +0800] "GET /api/videos/V-01/download HTTP/1.1" 200 8192 "-" "DemoBrowser"
+192.0.2.10 - - [10/Nov/2026:09:06:02 +0800] "GET /api/videos/V-02/download HTTP/1.1" 206 1024 "-" "DemoBrowser"

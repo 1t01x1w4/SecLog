@@ -1,0 +1,84 @@
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from itertools import chain, islice
+from pathlib import Path
+from typing import LiteralString
+
+from alembic import command
+from alembic.config import Config
+from fastapi import HTTPException
+from sqlalchemy import URL, create_engine, event
+
+
+def now():
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def database(root):
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    engine = create_engine(
+        URL.create("sqlite", database=str(root / "seclog.db")),
+        connect_args={"timeout": 60},
+    )
+
+    @event.listens_for(engine, "connect")
+    def configure(conn, _):
+        conn.execute("PRAGMA foreign_keys=ON")
+        # Keep more index pages hot during large imports without relaxing durability.
+        conn.execute("PRAGMA cache_size=-8192")
+        conn.execute("PRAGMA temp_store=FILE")
+
+    config = Config()
+    config.set_main_option(
+        "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
+    )
+    with engine.begin() as conn:
+        # SQLite's legacy transaction mode does not start a transaction for DDL.
+        # Keep index replacement, backfill and Alembic's revision update atomic.
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        config.attributes["connection"] = conn
+        command.upgrade(config, "head")
+    return engine
+
+
+@contextmanager
+def transaction(engine, write=False):
+    with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield Store(conn)
+
+
+class Store:
+    def __init__(self, conn):
+        self.run = conn.exec_driver_sql
+
+    def rows(self, sql, *args):
+        return [dict(r) for r in self.run(sql, args).mappings()]
+
+    def one(self, sql, *args):
+        row = self.run(sql, args).mappings().first()
+        if row is None:
+            raise HTTPException(404, "记录不存在")
+        return dict(row)
+
+    def insert_many(
+        self,
+        table: LiteralString,
+        columns: LiteralString,
+        rows,
+        *,
+        conflict: LiteralString = "",
+    ):
+        """Identifiers are fixed by callers. Bind all values, at most 999 per statement."""
+        width = columns.count(",") + 1
+        group = "(" + ",".join("?" for _ in range(width)) + ")"
+        iterator = iter(rows)
+        while batch := list(islice(iterator, 999 // width)):
+            values = ",".join([group] * len(batch))
+            self.run(
+                f"INSERT INTO {table}({columns}) VALUES {values} {conflict}",
+                tuple(chain.from_iterable(batch)),
+            )
+
+    def insert(self, sql, *args):
+        return self.run(sql, args).lastrowid

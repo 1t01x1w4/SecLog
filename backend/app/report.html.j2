@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{% set number = "IR-%03d"|format(c.id) %}
+<title>{{ number }} · {{ redact(c.title) }} · SecLog</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0;background:#edf2f4;color:#193445;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
+main {max-width:1180px;margin:32px auto;background:white;box-shadow:0 8px 48px #21384412}
+header,section,footer {padding:26px 4.5%}
+header {background:#142f3b;color:white;border-top:5px solid #29b99d}
+.brand {color:#83e7d1;font-weight:700;letter-spacing:.08em}
+.brand span {float:right;font-weight:400;letter-spacing:normal}
+h1 {font-size:clamp(23px,3vw,34px);line-height:1.35;margin:26px 0 12px}
+h2 {margin:0 0 14px;font-size:19px;border-left:4px solid #168571;padding-left:12px}
+h3 {font-size:16px;margin:0}
+ul,p {margin:8px 0}
+section+section,footer {border-top:1px solid #d8e3e6}
+section p,footer,small {color:#516975}
+.stats {display:grid;grid-template-columns:repeat(4,1fr);background:#e4f4f0;color:#226259;padding:14px 4.5%;gap:12px}
+.stats b {display:block;font-size:26px;line-height:1.2;color:#123b39;font-variant-numeric:tabular-nums}
+.scroll {overflow-x:auto;margin-top:16px}
+table {width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+td,th {padding:9px 8px;vertical-align:top;text-align:left;border-bottom:1px solid #dae4e7}
+th {color:#315463;background:#eaf0f3;white-space:nowrap}
+tbody tr:nth-child(even) {background:#f6f9fa}
+code {font:13px/1.6 Consolas,monospace;word-break:break-all}
+.warn {color:#a4371a;font-weight:600}
+.note {background:#fbf4e8;color:#774b10;padding:10px 14px}
+.entry {margin:14px 0;padding-left:14px;border-left:2px solid #dae4e7}
+.entry p {color:#193445;margin:3px 0}
+@media(max-width:760px) {
+  main {margin:0}.stats {grid-template-columns:1fr 1fr}
+  table {min-width:680px}.brand span {float:none;display:block}
+}
+@page {size:A4 landscape;margin:12mm}
+@media print {
+  body,main,header {background:white;color:#132d37;box-shadow:none;font-size:10pt;margin:0;max-width:none}
+  header,section,footer {padding:10pt 0}.brand {color:#126351}
+  .scroll {overflow:visible}table {min-width:0;table-layout:fixed;font-size:8pt}
+  th,td {white-space:normal;padding:4pt}code {font-size:8pt}
+  thead {display:table-header-group}
+  tr,.entry,.stats {break-inside:avoid}h1,h2,h3 {break-after:avoid}
+}
+</style>
+</head>
+<body>
+{% macro stamp(value) -%}
+{{ value[:10] }}<br>{{ value[11:]|replace("+00:00","")|replace(".000000","") }}
+{%- endmacro %}
+{% macro ref(row) -%}#{{ row.import_id }} / {{ row.row_no }}{%- endmacro %}
+<main>
+<header>
+<div class="brand">SecLog &nbsp; / &nbsp; 调查报告 <span>模拟演练 · {{ number }}</span></div>
+<h1>{{ redact(c.title) }}</h1>
+<div>{{ c.status }} &nbsp; · &nbsp; 负责人 {{ redact(c.owner) }} &nbsp; · &nbsp; 来源 {{ redact(c.source) }} &nbsp; · &nbsp; 建案 {{ c.created_at }}</div>
+</header>
+<div class="stats">
+<div><b>{{ c.alerts|length }}</b>告警快照</div><div><b>{{ total }}</b>主事件</div>
+<div><b>{{ file_count }}</b>引用文件批次</div><div><b>{{ requests }}</b>应用接受的下载请求</div>
+</div>
+<section>
+<h2>事实与时间线</h2>
+{% for a in c.alerts %}
+<div><strong>#{{ a.id }} · {{ a.rule }} v{{ a.version }}</strong> &nbsp; 触发事件 {{ display(a.trigger_id) }}
+{% if not a.current %}<span class="warn">重算前快照，待核对</span>{% endif %}</div>
+{% endfor %}
+<p>时间统一展示为 UTC，等时顺序不表示因果。账号、主机、地址和对象使用报告内代号。Windows 按事件序号定位，其余文件按行号定位。</p>
+{% if audit %}<p>应用侧 {{ users }} 个已识别账号，应用接受 {{ requests }} 次下载请求，涉及 {{ objects }} 个不同对象。</p>{% endif %}
+{% if ssh %}<p>SSH 认证失败 {{ failed }} 次，成功 {{ accepted }} 次。失败账号仅代表尝试使用的名称。</p>{% endif %}
+{% if windows %}<p>Windows 登录失败 {{ win_failed }} 次，成功 {{ win_accepted }} 次。</p>{% endif %}
+<div class="scroll"><table>
+<thead><tr><th>UTC</th><th>事件 / 角色</th><th>操作 / 结果</th><th>账号</th><th>观察地址</th><th>主机或对象</th><th>认证方式</th><th>批次 / 位置</th></tr></thead>
+<tbody>
+{% for e in events %}
+<tr>
+<td>{{ stamp(e.occurred_at_utc) }}</td><td>{{ display(e.source_event_id) }}<br>{{ e.role }}</td>
+<td>{{ e.action }}<br><b{% if e.outcome=="FAIL" %} class="warn"{% endif %}>{{ e.outcome }}</b></td>
+<td>{{ account(e) }}{% if e.invalid_user %}（无效用户）{% endif %}</td>
+<td>{{ alias("地址",e.observed_ip) }}</td>
+<td>{{ alias("对象",e.object_id) if e.kind=="audit" else alias("主机",e.host) }}</td>
+<td>{{ redact(e.auth_method or "—") }}</td><td>{{ ref(e) }}</td>
+</tr>
+{% endfor %}
+</tbody></table></div>
+</section>
+{% if windows %}
+<section>
+<h2>Windows 安全事件</h2>
+<div class="scroll"><table>
+<thead><tr><th>事件</th><th>EventID</th><th>EventRecordID</th><th>登录类型</th><th>失败状态</th><th>角色</th></tr></thead>
+<tbody>
+{% for e in windows_rows %}
+<tr><td>{{ display(e.source_event_id) }}</td><td>{{ e.event_code }}</td><td>{{ e.record_id }}</td><td>{{ e.logon_type }}</td><td>{{ e.failure_status or "—" }}</td><td>{{ e.role }}</td></tr>
+{% endfor %}
+</tbody></table></div>
+</section>
+{% endif %}
+{% if gateway %}
+<section>
+<h2>Nginx 网关证据</h2>
+<p>差值为网关时间减应用时间。候选与冲突需要人工复核。字节数不能证明接收人身份或完整接收，不同快照和候选可能重复引用同一行。</p>
+<div class="scroll"><table>
+<thead><tr><th>事件 / 告警</th><th>判定与依据</th><th>UTC</th><th>差值（秒）</th><th>HTTP</th><th>响应体字节</th><th>说明</th><th>批次 / 行</th></tr></thead>
+<tbody>
+{% for event,link,req in gateway %}
+<tr><td>{{ display(event.source_event_id) }} / #{{ link.alert_id }}</td>
+<td><strong>{{ states[link.state] }}</strong><br>{{ link.reason }}{% if link.total > link.requests|length %}（列出 {{ link.requests|length }} / {{ link.total }} 条）{% endif %}</td>
+<td>{{ stamp(req.occurred_at_utc) }}</td><td>{{ req.delta_seconds }}</td><td>{{ req.status }}</td><td>{{ req.body_bytes_sent }}</td><td>{{ req.note }}</td><td>{{ ref(req) }}</td></tr>
+{% endfor %}
+</tbody></table></div>
+</section>
+{% endif %}
+{% if peer_rows %}
+<section>
+<h2>跨源候选</h2>
+<p class="note">同一来源实例、同一地址、相差不超过 120 秒。差值为候选时间减主事件时间。每类最多列最近 3 条，不计入主事件数。共享出口与时钟偏差可能造成误关联，不能据此确认同一身份或会话。</p>
+<div class="scroll"><table>
+<thead><tr><th>主事件 / 告警</th><th>候选来源 / 总数</th><th>UTC</th><th>差值（秒）</th><th>操作 / 结果</th><th>账号</th><th>主机</th><th>批次 / 位置</th></tr></thead>
+<tbody>
+{% for event,group,p in peer_rows %}
+<tr><td>{{ display(event.source_event_id) }} / #{{ group.alert_id }}</td><td>{{ p.kind }} / {{ group.total }}</td>
+<td>{{ stamp(p.occurred_at_utc) }}</td><td>{{ p.delta_seconds }}</td><td>{{ p.action }} {{ p.outcome }}
+{% if p.event_code %}<br>{{ p.event_code }} · 记录 {{ p.record_id }} · 类型 {{ p.logon_type }}{% endif %}</td>
+<td>{{ account(p) }}</td><td>{{ alias("主机",p.host) if p.host else "—" }}</td><td>{{ ref(p) }}</td></tr>
+{% endfor %}
+</tbody></table></div>
+</section>
+{% endif %}
+{% for name,kinds in sections %}
+<section>
+<h2>{{ name }}</h2>
+{% if name.startswith("未知") %}
+{% if windows %}<p>4624 仅作上下文。请核实目标主机、域账号及会话记录，登录成功不能证明主机已被入侵。</p>{% endif %}
+{% if ssh %}<p>SSH 成功认证仅作上下文。请核对主机与账号授权，地址或账号相同无法确认应用身份。</p>{% endif %}
+{% if audit %}<p>同一 IP 不能证明同一身份，同一账号不能证明同一会话。应用日志无法确认传输完成、业务授权或恶意篡改。请核对网关记录和审批单。</p>{% endif %}
+{% endif %}
+{% for r in c.entries if r.kind in kinds and (not name.startswith("已执行") or r.task.result) %}
+<div class="entry">
+<small>{{ r.recorded_at }} · {{ redact(r.author) }} · {{ r.kind }}{% if r.event_id %} · 事件 {{ display(r.source_event_id) }}{% endif %}</small>
+{% if name.startswith("已执行") %}
+<p>{{ redact(r.task.target) }} · {{ display(r.task.executed_at) }} · {{ redact(r.task.result) }} · 复核依据 {{ redact(r.task.verification) }}</p>
+{% else %}
+<p>{{ redact(r.content) }}</p>
+{% if r.task %}<p>{{ redact(r.task.target) }} · {{ redact(r.task.owner) }} · {{ r.task.approval }}</p>{% endif %}
+{% endif %}
+</div>
+{% else %}<p>暂无记录。</p>{% endfor %}
+</section>
+{% endfor %}
+<section>
+<h2>证据文件 SHA-256</h2>
+{% for batch,sha in files %}<div>批次 #{{ batch }} &nbsp; <code>{{ sha }}</code></div>{% endfor %}
+</section>
+<footer>本工作台未对任何账号、文件或服务器实施处置。分享前请人工核对自由文本、人员标签与事件编号。</footer>
+</main>
+</body>
+</html>

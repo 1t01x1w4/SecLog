@@ -1,0 +1,2 @@
+2026-11-12T09:00:03+08:00 jump-01 sshd[1001]: Accepted publickey for backup from 192.0.2.10 port 51555 ssh2
+2026-11-12T09:00:05+08:00 jump-02 sshd[1002]: Failed password for U-A from 198.51.100.2 port 51600 ssh2

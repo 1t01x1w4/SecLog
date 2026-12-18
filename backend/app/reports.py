@@ -1,0 +1,124 @@
+import re
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import Depends
+from fastapi.responses import Response, StreamingResponse
+from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
+
+from .cases import case_info
+from .db import Store
+from .evidence import case_total, session
+from .report_data import formatters, main_rows, summarize, windows_rows
+
+SECTIONS = (
+    ("推断与影响", ("研判", "影响")),
+    ("未知与证据缺口", ("证据缺口",)),
+    ("建议措施", ("任务",)),
+    ("已执行措施（模拟）", ("任务",)),
+    ("结论与复核", ("结论", "复核")),
+    ("补证与调查记录", ("笔记", "补证", "流转", "关联")),
+)
+
+
+def plain(value):
+    value = " ".join(str(value).split())
+    return re.sub(
+        r"\S+@\S+|(?:\d{1,3}\.){3}\d{1,3}|(?:[\da-fA-F]{0,4}:){3,}[\da-fA-F:]+",
+        "〔已隐藏〕",
+        value,
+    )
+
+
+def clean(value):
+    return re.sub(
+        r"[^\w\u4e00-\u9fff ，。；、：！？（）→·,./〔〕-]",
+        lambda m: f"&#{ord(m[0])};",
+        plain(value),
+    )
+
+
+env = Environment(
+    loader=FileSystemLoader(Path(__file__).parent),
+    undefined=StrictUndefined,
+    autoescape=select_autoescape(("html.j2",)),
+    trim_blocks=True,
+    lstrip_blocks=True,
+)
+env.filters["safe_text"] = clean
+
+
+# A streaming response is consumed after the endpoint returns. Keep a single
+# read snapshot until the last chunk, including disconnects.
+ReportDB = Annotated[Store, Depends(session, scope="request")]
+CHUNK_BYTES = 64 * 1024
+PREVIEW_SIZE = 50
+
+
+def chunks(db, case, *, html=False):
+    cid = case["id"]
+    total = case_total(db, cid)
+    template = env.get_template("report.html.j2" if html else "report.md.j2")
+    # An empty SQLite filename opens a disposable private database. Starlette
+    # may advance the iterator on different worker threads, always serially.
+    with closing(sqlite3.connect("", check_same_thread=False)) as scratch:
+        lengths, summary = summarize(db, cid, scratch)
+        tokens = template.generate(
+            sections=SECTIONS,
+            c=case,
+            total=total,
+            events=main_rows(db, cid),
+            windows_rows=windows_rows(db, cid) if summary["windows"] else (),
+            states={"matched": "请求级匹配", "candidate": "候选", "conflict": "冲突"},
+            **summary,
+            **formatters(scratch, lengths, plain if html else clean),
+        )
+        buffer = bytearray()
+        for token in tokens:
+            buffer.extend(token.encode())
+            if len(buffer) >= CHUNK_BYTES:
+                yield bytes(buffer)
+                buffer.clear()
+        if buffer:
+            yield bytes(buffer)
+
+
+def download(db, case, *, html=False):
+    ext = "html" if html else "md"
+    return StreamingResponse(
+        chunks(db, case, html=html),
+        media_type="text/html" if html else "text/markdown",
+        headers={
+            "Content-Disposition": f'attachment; filename="IR-{case["id"]:03}.{ext}"'
+        },
+    )
+
+
+def html_report(cid: int, db: ReportDB):
+    return download(db, case_info(db, cid), html=True)
+
+
+def report(cid: int, db: ReportDB, preview: bool = False):
+    case = case_info(db, cid)
+    if preview and (total := case_total(db, cid)) > PREVIEW_SIZE:
+        # Preview has no free text, identifiers of people, or mutable links.
+        lines = [
+            f"# IR-{cid:03} · 时间线预览",
+            f"共 {total} 条主事件，仅预览前 {PREVIEW_SIZE} 条。下载可获取完整报告。",
+            "| UTC | 原事件 | 角色 | 操作 | 批次 / 位置 |",
+            "|---|---|---|---|---|",
+        ]
+        for e in db.rows(
+            """SELECT e.occurred_at_utc,e.source_event_id,t.role,e.action,e.outcome,r.import_id,r.row_no
+            FROM case_timeline t JOIN events e ON e.id=t.event_id JOIN import_rows r ON r.event_id=e.id AND r.status='added'
+            WHERE t.case_id=? AND t.position<=? ORDER BY t.position""",
+            cid,
+            PREVIEW_SIZE,
+        ):
+            lines.append(
+                f"| {e['occurred_at_utc']} | {clean(e['source_event_id'])} | {e['role']} | {e['action']} {e['outcome']} | {e['import_id']} / {e['row_no']} |"
+            )
+        return Response("\n".join(lines), media_type="text/markdown")
+    return download(db, case)

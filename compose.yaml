@@ -1,0 +1,20 @@
+services:
+  seclog:
+    build: .
+    ports:
+      - "127.0.0.1:8765:8000"
+    volumes:
+      - seclog-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=96m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/imports', timeout=4)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+volumes:
+  seclog-data:

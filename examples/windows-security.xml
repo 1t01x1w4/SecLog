@@ -1,0 +1,206 @@
+<Events xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <Event>
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4625</EventID>
+      <TimeCreated SystemTime="2026-11-12T00:58:00.0000000Z"/>
+      <EventRecordID>800</EventRecordID>
+      <Channel>Security</Channel>
+      <Computer>node-a.lab</Computer>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">U-A</Data>
+      <Data Name="TargetDomainName">LAB</Data>
+      <Data Name="LogonType">10</Data>
+      <Data Name="IpAddress">::ffff:192.0.2.10</Data>
+      <Data Name="IpPort">51000</Data>
+      <Data Name="AuthenticationPackageName">Negotiate</Data>
+      <Data Name="Status">0xc000006d</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4625</EventID>
+      <TimeCreated SystemTime="2026-11-12T00:58:28.0000000Z"/>
+      <EventRecordID>801</EventRecordID>
+      <Channel>Security</Channel>
+      <Computer>node-a.lab</Computer>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">U-A</Data>
+      <Data Name="TargetDomainName">LAB</Data>
+      <Data Name="LogonType">10</Data>
+      <Data Name="IpAddress">192.0.2.10</Data>
+      <Data Name="IpPort">51001</Data>
+      <Data Name="AuthenticationPackageName">Negotiate</Data>
+      <Data Name="Status">0xc000006d</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4625</EventID>
+      <TimeCreated SystemTime="2026-11-12T00:58:49.0000000Z"/>
+      <EventRecordID>802</EventRecordID>
+      <Channel>Security</Channel>
+      <Computer>node-b.lab</Computer>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">U-A</Data>
+      <Data Name="TargetDomainName">LAB</Data>
+      <Data Name="LogonType">10</Data>
+      <Data Name="IpAddress">192.0.2.10</Data>
+      <Data Name="IpPort">51002</Data>
+      <Data Name="AuthenticationPackageName">Negotiate</Data>
+      <Data Name="Status">0xc000006d</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4625</EventID>
+      <TimeCreated SystemTime="2026-11-12T00:59:00.0000000Z"/>
+      <EventRecordID>803</EventRecordID>
+      <Channel>Security</Channel>
+      <Computer>node-a.lab</Computer>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">U-A</Data>
+      <Data Name="TargetDomainName">LAB</Data>
+      <Data Name="LogonType">10</Data>
+      <Data Name="IpAddress">192.0.2.10</Data>
+      <Data Name="IpPort">51003</Data>
+      <Data Name="AuthenticationPackageName">Negotiate</Data>
+      <Data Name="Status">0xc000006d</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4625</EventID>
+      <TimeCreated SystemTime="2026-11-12T00:59:10.0000000Z"/>
+      <EventRecordID>804</EventRecordID>
+      <Channel>Security</Channel>
+      <Computer>node-a.lab</Computer>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">U-A</Data>
+      <Data Name="TargetDomainName">LAB</Data>
+      <Data Name="LogonType">10</Data>
+      <Data Name="IpAddress">192.0.2.10</Data>
+      <Data Name="IpPort">51004</Data>
+      <Data Name="AuthenticationPackageName">Negotiate</Data>
+      <Data Name="Status">0xc000006d</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4625</EventID>
+      <TimeCreated SystemTime="2026-11-12T00:59:20.0000000Z"/>
+      <EventRecordID>805</EventRecordID>
+      <Channel>Security</Channel>
+      <Computer>node-a.lab</Computer>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">U-A</Data>
+      <Data Name="TargetDomainName">LAB</Data>
+      <Data Name="LogonType">10</Data>
+      <Data Name="IpAddress">192.0.2.10</Data>
+      <Data Name="IpPort">51005</Data>
+      <Data Name="AuthenticationPackageName">Negotiate</Data>
+      <Data Name="Status">0xc000006d</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4624</EventID>
+      <TimeCreated SystemTime="2026-11-12T00:59:35.0000000Z"/>
+      <EventRecordID>806</EventRecordID>
+      <Channel>Security</Channel>
+      <Computer>node-b.lab</Computer>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">U-A</Data>
+      <Data Name="TargetDomainName">LAB</Data>
+      <Data Name="LogonType">10</Data>
+      <Data Name="IpAddress">192.0.2.10</Data>
+      <Data Name="IpPort">51006</Data>
+      <Data Name="AuthenticationPackageName">Negotiate</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4624</EventID>
+      <TimeCreated SystemTime="2026-11-12T00:59:40.0000000Z"/>
+      <EventRecordID>807</EventRecordID>
+      <Channel>Security</Channel>
+      <Computer>node-a.lab</Computer>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">U-A</Data>
+      <Data Name="TargetDomainName">LAB</Data>
+      <Data Name="LogonType">3</Data>
+      <Data Name="IpAddress">192.0.2.10</Data>
+      <Data Name="IpPort">51007</Data>
+      <Data Name="AuthenticationPackageName">Negotiate</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4624</EventID>
+      <TimeCreated SystemTime="2026-11-12T00:59:50.0000000Z"/>
+      <EventRecordID>808</EventRecordID>
+      <Channel>Security</Channel>
+      <Computer>node-a.lab</Computer>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">backup</Data>
+      <Data Name="TargetDomainName">LAB</Data>
+      <Data Name="LogonType">10</Data>
+      <Data Name="IpAddress">192.0.2.10</Data>
+      <Data Name="IpPort">51008</Data>
+      <Data Name="AuthenticationPackageName">Negotiate</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4624</EventID>
+      <TimeCreated SystemTime="2026-11-12T01:00:01.0000000Z"/>
+      <EventRecordID>809</EventRecordID>
+      <Channel>Security</Channel>
+      <Computer>node-a.lab</Computer>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">U-A</Data>
+      <Data Name="TargetDomainName">LAB</Data>
+      <Data Name="LogonType">2</Data>
+      <Data Name="IpAddress">-</Data>
+      <Data Name="IpPort">0</Data>
+      <Data Name="AuthenticationPackageName">Negotiate</Data>
+    </EventData>
+  </Event>
+  <Event>
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4634</EventID>
+      <TimeCreated SystemTime="2026-11-12T01:00:05.0000000Z"/>
+      <EventRecordID>810</EventRecordID>
+      <Channel>Security</Channel>
+      <Computer>node-a.lab</Computer>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">U-A</Data>
+      <Data Name="TargetDomainName">LAB</Data>
+      <Data Name="LogonType">10</Data>
+      <Data Name="IpAddress">192.0.2.10</Data>
+      <Data Name="IpPort">51010</Data>
+      <Data Name="AuthenticationPackageName">Negotiate</Data>
+    </EventData>
+  </Event>
+</Events>

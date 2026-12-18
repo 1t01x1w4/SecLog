@@ -1,0 +1,95 @@
+# IR-{{ "%03d"|format(c.id) }} · {{ redact(c.title) }}
+
+**模拟演练 · {{ c.status }} · 负责人 {{ redact(c.owner) }}**
+
+来源 {{ redact(c.source) }}，{% if ssh or windows %}时间统一展示为 UTC{% else %}当地时间 {{ timezone|safe_text }}{% endif %}。账号、地址、对象以本报告内的代号展示。发布前请人工复查文本与事件编号。
+{% for a in c.alerts %}
+- 告警 #{{ a.id }} · {{ a.rule }} v{{ a.version }} · 触发事件 {{ a.trigger_id|safe_text }}{% if not a.current %}（重算前快照，待核对）{% endif %}{{ "\n" }}
+{% endfor %}
+
+## 事实与时间线
+
+{% if ssh or windows %}
+共 {{ total }} 条事件。{% if windows %}Windows 登录失败 {{ win_failed }} 次，成功 {{ win_accepted }} 次。{% endif %}{% if ssh %}SSH 认证失败 {{ failed }} 次，成功 {{ accepted }} 次。失败记录中的账号仅代表尝试使用的名称。{% endif %}{% if audit %}应用侧记录 {{ audit }} 条，应用接受 {{ requests }} 次下载请求，涉及 {{ objects }} 个不同对象。{% endif %}{{ "\n" }}
+
+| UTC | 事件 | 角色 | 操作 | 账号 | 地址 | 主机或对象 | 认证方式 | 批次 / 行或事件序号 |
+|---|---|---|---|---|---|---|---|---|
+{% for e in events %}
+| {{ e.occurred_at_utc }} | {{ e.source_event_id|safe_text }} | {{ e.role }} | {{ e.action }} {{ e.outcome }} | {{ account(e) }}{% if e.invalid_user %}（无效用户）{% endif %} | {{ alias("地址",e.observed_ip) }} | {{ alias("主机",e.host) if e.kind!="audit" else alias("对象",e.object_id) }} | {{ redact(e.auth_method or "无") }} | {{ e.import_id }} / {{ e.row_no }} |
+{% endfor %}
+{% else %}
+共 {{ total }} 条事件，{{ users }} 个已识别账号，应用接受 {{ requests }} 次下载请求，涉及 {{ objects }} 个不同对象。等时记录的展示顺序不表示因果。
+
+| 当地时间 | 原事件 | 角色 | 操作 | 账号 | 来源地址 | 对象 | 批次 / 行 |
+|---|---|---|---|---|---|---|---|
+{% for e in events %}
+| {{ e.observed_local }} | {{ e.source_event_id|safe_text }} | {{ e.role }} | {{ e.action }} {{ e.outcome }} | {{ alias("账号",e.actor_id) }} | {{ alias("地址",e.observed_ip) }} | {{ alias("对象",e.object_id) }} | {{ e.import_id }} / {{ e.row_no }} |
+{% endfor %}
+{% endif %}
+
+{% if gateway %}
+## Nginx 网关证据
+
+按告警快照列出应用与网关的对照。候选和冲突仅供核对，不能作为已匹配的请求。时间差为网关时间减去应用时间。响应体字节数不能证明文件完整接收、接收人身份或最终用途。
+
+| 应用事件 / 告警 | 判定 | 依据 | 网关 UTC | 差值（秒） | HTTP | 响应体字节 | 说明 | 网关批次 / 行 |
+|---|---|---|---|---:|---:|---:|---|---|
+{% for event,link,req in gateway %}
+| {{ event.source_event_id|safe_text }} / #{{ link.alert_id }} | {{ states[link.state] }} | {{ link.reason }}{% if link.total > link.requests|length %}（仅列前 {{ link.requests|length }} / {{ link.total }} 条）{% endif %} | {{ req.occurred_at_utc }} | {{ req.delta_seconds }} | {{ req.status }} | {{ req.body_bytes_sent }} | {{ req.note }} | {{ req.import_id }} / {{ req.row_no }} |
+{% endfor %}
+
+未列出的事件在所选告警快照中无可用网关关联。不同快照或候选可能指向同一行，请勿加总。
+
+{% endif %}
+{% if windows %}
+## Windows 安全事件
+
+| 事件 | EventID | EventRecordID | 登录类型 | 失败状态 | 角色 |
+|---|---|---|---|---|---|
+{% for e in windows_rows %}
+| {{ e.source_event_id|safe_text }} | {{ e.event_code }} | {{ e.record_id }} | {{ e.logon_type }} | {{ e.failure_status or "无" }} | {{ e.role }} |
+{% endfor %}
+
+{% endif %}
+{% if peer_rows %}
+## 跨源候选
+
+同一来源实例内，观察地址相同且相差不超过 120 秒。差值为候选时间减主事件时间。每类仅列最近 3 条，可能重复引用，不计入主事件数。共享出口或时钟偏差可能造成误关联，不能据此确认同一身份或会话。Windows 按文件内事件序号定位。
+
+| 主事件 / 告警 | 候选来源 / 总数 | UTC | 差值（秒） | 事件 | 账号 | 主机 | 批次 / 行或事件序号 |
+|---|---|---|---:|---|---|---|---|
+{% for event,group,p in peer_rows %}
+| {{ event.source_event_id|safe_text }} / #{{ group.alert_id }} | {{ p.kind }} / {{ group.total }} | {{ p.occurred_at_utc }} | {{ p.delta_seconds }} | {{ p.action }} {{ p.outcome }}{% if p.event_code %} · {{ p.event_code }} / 记录 {{ p.record_id }} / 类型 {{ p.logon_type }}{% endif %} | {{ account(p) }} | {{ alias("主机",p.host) if p.host else "无" }} | {{ p.import_id }} / {{ p.row_no }} |
+{% endfor %}
+
+{% endif %}
+{% if gateway or ssh or windows or peer_rows %}
+### 证据文件 SHA-256
+
+{% for batch,sha in files %}
+- 批次 #{{ batch }} · {{ sha }}
+{% endfor %}
+
+{% endif %}
+{% for name,kinds in sections %}
+## {{ name }}
+
+{% if name.startswith("未知") %}
+{% if windows %}
+4624 仅作上下文。请核实目标主机、域账号及会话记录。登录成功不能证明此前失败来自同一人或主机已被入侵。
+{% endif %}
+{% if ssh %}
+SSH 成功认证仅作上下文，不能证明此前失败由同一人发起或主机已被入侵。请核实主机、账号授权及会话记录，不能仅凭相同地址或账号名关联应用身份。
+{% endif %}
+{% if audit %}
+同一 IP 不能证明同一身份，同一账号不能证明同一会话。应用日志无法确认传输完成、业务授权或恶意篡改。请核对网关记录和审批单。
+{% endif %}
+{% endif %}
+{% for r in c.entries if r.kind in kinds and (not name.startswith("已执行") or r.task.result) %}
+- {{ r.recorded_at }} · {{ redact(r.author) }} · {{ r.kind }} · {% if name.startswith("已执行") %}{{ redact(r.task.target) }} · {{ r.task.executed_at|safe_text }} · {{ redact(r.task.result) }} · 复核依据 {{ redact(r.task.verification) }}{% else %}{{ redact(r.content) }}{% if r.task %} · {{ redact(r.task.target) }} · {{ redact(r.task.owner) }} · {{ r.task.approval }}{% endif %}{% endif %}{% if r.event_id %}（事件 {{ r.source_event_id|safe_text }}）{% endif %}{{ "\n" }}
+{% else %}
+暂无记录。
+{% endfor %}
+
+{% endfor %}
+本工作台未对任何账号、文件或服务器实施处置。

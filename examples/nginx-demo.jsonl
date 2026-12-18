@@ -1,0 +1,7 @@
+{"time_iso8601":"2026-11-12T09:00:02+08:00","remote_addr":"192.0.2.10","request_method":"GET","uri":"/api/videos/V-01/download","request_id":"req-501","status":200,"body_bytes_sent":8192}
+{"time_iso8601":"2026-11-12T01:00:11Z","remote_addr":"192.0.2.10","request_method":"GET","uri":"/api/videos/V-02/download","request_id":"req-502","status":206,"body_bytes_sent":1024}
+{"time_iso8601":"2026-11-12T09:00:21+08:00","remote_addr":"192.0.2.10","request_method":"GET","uri":"/api/videos/V-03/download","request_id":"req-503","status":502,"body_bytes_sent":157}
+{"time_iso8601":"2026-11-12T09:00:32+08:00","remote_addr":"192.0.2.10","request_method":"GET","uri":"/api/videos/V-04/download","request_id":"-","status":200,"body_bytes_sent":4096}
+{"time_iso8601":"2026-11-12T09:00:33+08:00","remote_addr":"192.0.2.10","request_method":"GET","uri":"/api/videos/V-04/download","request_id":"-","status":499,"body_bytes_sent":0}
+{"time_iso8601":"2026-11-12T09:00:41+08:00","remote_addr":"192.0.2.10","request_method":"GET","uri":"/api/videos/V-99/download","request_id":"req-506","status":200,"body_bytes_sent":300}
+{"time_iso8601":"2026-11-12T09:00:51+08:00","remote_addr":"192.0.2.10","request_method":"GET","uri":"/api/videos/V-06/download","request_id":"req-other","status":200,"body_bytes_sent":512}
