@@ -96,12 +96,22 @@ def exercise(page, output):
     click("查询")
     expect(page.get_by_text("req-501", exact=True)).not_to_be_visible()
     expect(page.get_by_text("req-503", exact=True)).to_be_visible()
+    # Reproduce a slow detail response after the list is already interactive.
+    pending_details = []
+    page.route("**/api/alerts/5", pending_details.append, times=1)
     page.locator("tr").filter(has_text="gateway-demo · Nginx").get_by_role(
         "button", name="分析"
     ).click()
     page.get_by_label("选择 R02 #5").check()
     fill("案件标题", "网关与应用日志核对")
-    fill("关联依据", "复核响应状态与传输依据")
+    link_reason = "复核响应状态与传输依据"
+    fill("关联依据", link_reason)
+    pending_details.pop().continue_()
+    expect(page.get_by_role("heading", name="单条研判 · #5")).to_be_visible()
+    expect(page.get_by_label("关联依据")).to_have_value(link_reason)
+    click("#3 · R03 文件完整性异常")
+    expect(page.get_by_role("heading", name="单条研判 · #3")).to_be_visible()
+    expect(page.get_by_label("关联依据")).to_have_value(link_reason)
     click("建立案件")
     expect(page.get_by_role("heading", name="案件工作台", exact=True)).to_be_visible()
     page.get_by_role("button", name="09:00:20", exact=False).click()

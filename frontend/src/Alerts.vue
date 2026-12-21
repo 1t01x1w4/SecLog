@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, computed, onMounted } from "vue";
+import { reactive, ref, computed, onMounted, watch } from "vue";
 import { ElMessage, ElPagination } from "element-plus";
 import {
   api,
@@ -33,34 +33,49 @@ const history = ref(false),
   checked = ref<number[]>([]);
 const title = ref(""),
   owner = ref(author.value),
-  reason = ref(""),
+  linkReason = ref(""),
+  reviewReason = ref(""),
   attach = ref(0);
 const eligible = computed(() =>
   cases.value.filter((c) => !["已关闭", "待复核"].includes(c.status)),
 );
-async function load(n: number, id?: number) {
-  data.value = await api(
+watch(checked, (ids) => {
+  if (!ids.length) linkReason.value = "";
+});
+
+// The list is interactive while its first detail request is still in flight.
+let requestId = 0;
+async function load(n: number) {
+  const request = ++requestId;
+  const result = await api<Page<Alert>>(
     "alerts?" + query({ ...filters, history: String(history.value) }, n),
   );
+  if (request !== requestId) return;
+  data.value = result;
   page.value = n;
   checked.value = [];
-  const target = id || data.value.items[0]?.id;
-  focus.value = target ? await api("alerts/" + target) : undefined;
-  reason.value = "";
+  focus.value = undefined;
+  reviewReason.value = "";
+  if (result.items.length) await loadDetail(result.items[0].id);
 }
 onMounted(() => load(1).catch(failure));
+async function loadDetail(id: number, eventPage?: number) {
+  const request = ++requestId;
+  const suffix = eventPage ? "?page=" + eventPage : "";
+  const detail = await api<Alert>("alerts/" + id + suffix);
+  if (request !== requestId) return;
+  if (focus.value?.id !== id) reviewReason.value = "";
+  focus.value = detail;
+}
 function open(id: number, eventPage = 1) {
-  perform(async () => {
-    if (focus.value?.id !== id) reason.value = "";
-    focus.value = await api("alerts/" + id + "?page=" + eventPage);
-  });
+  perform(() => loadDetail(id, eventPage));
 }
 function review(status: string) {
   perform(async () => {
     const id = focus.value!.id;
     await api("alerts/" + id + "/review", {
       author: author.value,
-      reason: reason.value,
+      reason: reviewReason.value,
       status,
     });
     await load(1);
@@ -71,7 +86,7 @@ function build() {
   perform(async () => {
     const payload = {
       author: author.value,
-      reason: reason.value,
+      reason: linkReason.value,
       alert_ids: checked.value,
     };
     const c = await (attach.value
@@ -203,7 +218,7 @@ function build() {
       /></template>
       <input
         required
-        v-model.trim="reason"
+        v-model.trim="linkReason"
         aria-label="关联依据"
         placeholder="关联依据与不确定性"
       /><button class="primary" :disabled="busy">
@@ -238,14 +253,20 @@ function build() {
           "
         >
           <textarea
-            v-model.trim="reason"
+            v-model.trim="reviewReason"
             placeholder="填写研判依据，例如已核对的工单编号和对象范围"
             aria-label="研判依据"
           ></textarea>
           <div class="row">
-            <button :disabled="busy || !reason" @click="review('正常业务')">
+            <button
+              :disabled="busy || !reviewReason"
+              @click="review('正常业务')"
+            >
               确认正常</button
-            ><button :disabled="busy || !reason" @click="review('待调查')">
+            ><button
+              :disabled="busy || !reviewReason"
+              @click="review('待调查')"
+            >
               待调查
             </button>
           </div>
