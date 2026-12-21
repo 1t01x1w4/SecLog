@@ -1,4 +1,4 @@
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { ElMessage } from "element-plus";
 export type GatewayRow = {
   id: number;
@@ -151,11 +151,37 @@ export type Task = {
   verification: string;
 };
 export type Page<T> = { items: T[]; total: number };
-export const author = ref("值班分析员");
+export const roles = { admin: "管理员", analyst: "分析员", viewer: "只读用户" };
+export type Role = keyof typeof roles;
+export type User = { name: string; role: Role };
+export const user = ref<User>();
+export const author = computed(() => user.value?.name ?? "");
+export const readonlyUser = computed(() => user.value?.role === "viewer");
+export const isAdmin = computed(() => user.value?.role === "admin");
 export const batches = ref<Batch[]>([]);
 export const cases = ref<Case[]>([]);
 export const selected = ref(0);
-export const view = ref(0);
+export type View =
+  | "overview"
+  | "imports"
+  | "alerts"
+  | "cases"
+  | "reports"
+  | "jobs"
+  | "rules"
+  | "users"
+  | "audit";
+export const view = ref<View>("overview");
+let nextAlerts = { source: "", status: "" };
+export function showAlerts(source = "", status = "") {
+  nextAlerts = { source, status };
+  view.value = "alerts";
+}
+export function takeAlertFilters() {
+  const filters = nextAlerts;
+  nextAlerts = { source: "", status: "" };
+  return filters;
+}
 export const busy = ref(false);
 export const stamp = (s: string) => s.slice(0, 19).replace("T", " ");
 export async function api<T>(path: string, body?: unknown): Promise<T> {
@@ -168,6 +194,7 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
     },
     body: form ? body : JSON.stringify(body),
   });
+  if (res.status === 401 && user.value) location.reload();
   if (!res.ok)
     throw new Error(
       (await res.json().catch(() => null))?.detail ||

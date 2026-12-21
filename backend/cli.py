@@ -2,6 +2,7 @@ import argparse
 import os
 from pathlib import Path
 
+from app.access import audit
 from app.batches import analyze, import_file
 from app.db import database, transaction
 
@@ -36,12 +37,14 @@ try:
                 args.kind,
                 args.year,
                 large=args.large,
+                cli=True,
             )
         )
 except (ValueError, OSError) as exc:
     parser.error(str(exc))
 with transaction(engine, True) as db:
     print(analyze(db, args.source, full=args.full))
+    audit(db, "[CLI]", "分析完成", args.source)
     if not args.large:
         for row in db.run(
             """SELECT a.rule,ae.role,e.source_event_id FROM alerts a JOIN alert_events ae ON a.id=ae.alert_id JOIN events e ON ae.event_id=e.id

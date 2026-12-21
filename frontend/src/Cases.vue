@@ -8,6 +8,7 @@ import {
   view,
   refresh,
   author,
+  readonlyUser,
   stamp,
   failure,
   type Case,
@@ -96,7 +97,9 @@ function save(move: boolean) {
 </script>
 <template>
   <CasePicker
-    ><button class="push" @click="view = 3">预览报告</button></CasePicker
+    ><button class="push" @click="view = 'reports'">
+      预览报告
+    </button></CasePicker
   >
   <section v-if="item">
     <h2>
@@ -121,7 +124,10 @@ function save(move: boolean) {
         @select="event = $event"
       />
       <div>
-        <form v-if="item.status !== '已关闭'" @submit.prevent="save(false)">
+        <form
+          v-if="!readonlyUser && item.status !== '已关闭'"
+          @submit.prevent="save(false)"
+        >
           <h3>追加调查记录</h3>
           <select aria-label="记录类型" v-model="kind">
             <option
@@ -194,7 +200,7 @@ function save(move: boolean) {
           >
           <button class="primary wide" :disabled="busy">保存记录</button>
         </form>
-        <form class="sub" @submit.prevent="save(true)">
+        <form v-if="!readonlyUser" class="sub" @submit.prevent="save(true)">
           <h3>{{ item.status === "已关闭" ? "重新打开" : "变更状态" }}</h3>
           <select required aria-label="下一状态" v-model="next">
             <option value="">选择下一状态</option>

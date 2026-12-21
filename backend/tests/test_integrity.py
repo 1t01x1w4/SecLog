@@ -2,11 +2,10 @@ import hashlib
 from io import BytesIO
 
 import pytest
-from fastapi.testclient import TestClient
 
 from app import cases
 from app.ingest import parse
-from app.main import ROOT, create_app
+from app.main import ROOT
 
 DATA = (ROOT / "examples/vsec-demo.csv").read_bytes()
 HEADER = DATA.splitlines()[0]
@@ -43,14 +42,6 @@ def test_row_isolation():
     rows = list(parse(BytesIO(data), "Asia/Shanghai"))
     assert [no for no, e, _ in rows if not e] == [2, 3, 4, 5]
     assert rows[-1][1]["occurred_at_utc"] == "2026-11-10T01:00:00.000000+00:00"
-
-
-@pytest.fixture
-def client(tmp_path):
-    with TestClient(
-        create_app(tmp_path), base_url="http://127.0.0.1", headers={"X-SecLog": "1"}
-    ) as c:
-        yield c
 
 
 def test_file_limits_and_digest(client, tmp_path):

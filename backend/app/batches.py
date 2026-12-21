@@ -5,6 +5,9 @@ from itertools import islice
 from operator import itemgetter
 from uuid import uuid4
 
+from fastapi import HTTPException
+
+from .access import audit, identity
 from .analysis import analyze as analyze
 from .bulk import deferred_indexes
 from .db import now, transaction
@@ -18,7 +21,17 @@ from .windows import parse_windows
 
 
 def import_file(
-    engine, root, stream, source, timezone, kind="audit", year=None, *, large=False
+    engine,
+    root,
+    stream,
+    source,
+    timezone,
+    kind="audit",
+    year=None,
+    *,
+    large=False,
+    request=None,
+    cli=False,
 ):
     max_bytes = LARGE_BYTES if large else MAX_SIZE
     limit = LARGE_RECORDS if large else DEFAULT_RECORDS
@@ -41,6 +54,12 @@ def import_file(
                 sha.update(chunk)
                 dest.write(chunk)
         with transaction(engine, True) as db, path.open("rb") as data:
+            actor_name = "[CLI]" if cli else None
+            if request:
+                actor = identity(db, request)
+                if not actor or actor["role"] == "viewer":
+                    raise HTTPException(403, "登录状态已变化")
+                actor_name = actor["name"]
             previous = db.run(
                 "SELECT timezone FROM imports WHERE source=? AND kind=? AND added>0 LIMIT 1",
                 (source, kind),
@@ -57,6 +76,8 @@ def import_file(
                 kind,
                 year,
             )
+            if actor_name:
+                audit(db, actor_name, "导入日志", f"#{batch} · {source} · {kind}")
             if nginx:
                 records = parse_access(data, limit=limit)
             elif kind == "windows":

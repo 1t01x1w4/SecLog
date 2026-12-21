@@ -2,9 +2,8 @@ import hashlib
 from io import BytesIO
 
 import pytest
-from fastapi.testclient import TestClient
 
-from app.main import ROOT, create_app
+from app.main import ROOT
 from app.windows import parse_windows
 
 EX = ROOT / "examples"
@@ -14,14 +13,6 @@ SSH = (EX / "linked-ssh.txt").read_bytes()
 AUDIT = (EX / "gateway-audit.csv").read_bytes()
 NGINX = (EX / "nginx-demo.jsonl").read_bytes()
 FIRST = XML[XML.index(b"<Event>") : XML.index(b"</Event>") + 8]
-
-
-@pytest.fixture
-def client(tmp_path):
-    with TestClient(
-        create_app(tmp_path), base_url="http://localhost", headers={"X-SecLog": "1"}
-    ) as c:
-        yield c
 
 
 def upload(c, data, kind="windows", source="demo"):

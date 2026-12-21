@@ -5,7 +5,7 @@ import json
 from datetime import datetime, timedelta
 from itertools import chain, islice
 
-from .detection import RULES, VERSION, spans
+from .detection import RULES, spans
 from .ingest import digest
 
 BLOCK = 500
@@ -17,7 +17,7 @@ def blocks(rows, size=BLOCK):
         yield chunk
 
 
-def plan(db, source, incremental):
+def plan(db, source, incremental, settings):
     """Store only trigger spans, ordered globally even if groups finish out of order."""
     db.run("""CREATE TEMP TABLE plans(rule,grp,stamp,trigger_id,lower_bound,last_stamp,
               PRIMARY KEY(stamp,trigger_id)) WITHOUT ROWID""")
@@ -33,7 +33,9 @@ def plan(db, source, incremental):
         (source,),
     )
     db.insert_many(
-        "plans", "rule,grp,stamp,trigger_id,lower_bound,last_stamp", spans(rows)
+        "plans",
+        "rule,grp,stamp,trigger_id,lower_bound,last_stamp",
+        spans(rows, settings),
     )
 
 
@@ -93,7 +95,7 @@ def lookup(db, keys):
     }
 
 
-def flush(db, source, pending):
+def flush(db, source, pending, settings):
     known = lookup(db, pending)
     if known:
         ids = [(aid,) for aid in known.values()]
@@ -109,7 +111,7 @@ def flush(db, source, pending):
             yield (
                 source,
                 rule,
-                VERSION,
+                settings[rule]["version"],
                 group,
                 start,
                 end,
@@ -138,8 +140,8 @@ def flush(db, source, pending):
     return len(fresh)
 
 
-def save_alerts(db, source, incremental, counts):
-    plan(db, source, incremental)
+def save_alerts(db, source, incremental, counts, settings):
+    plan(db, source, incremental, settings)
     db.run("CREATE TEMP TABLE retired(id INTEGER PRIMARY KEY,rule TEXT)")
     if incremental:
         db.run(
@@ -161,16 +163,16 @@ def save_alerts(db, source, incremental, counts):
     for span in db.run("SELECT * FROM plans ORDER BY stamp,trigger_id"):
         rule, group, _, trigger, _, _ = span
         counts[rule] += 1
-        fp = digest([VERSION, source, rule, group, trigger])
+        fp = digest([settings[rule]["version"], source, rule, group, trigger])
         start, signature, refs = snapshot(db, source, span)
         pending[fp, signature] = span, start, refs
         buffered += len(refs) if refs else BLOCK
         if len(pending) >= BLOCK or buffered >= 4096:
-            added += flush(db, source, pending)
+            added += flush(db, source, pending, settings)
             pending.clear()
             buffered = 0
     if pending:
-        added += flush(db, source, pending)
+        added += flush(db, source, pending, settings)
     superseded = db.run(
         "UPDATE alerts SET current=0 WHERE id IN (SELECT id FROM retired)"
     ).rowcount

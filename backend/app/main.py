@@ -1,4 +1,5 @@
 import os
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -6,11 +7,15 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .access import audit
+from .access import router as access_router
 from .api import router
-from .db import database
+from .db import database, transaction
 from .ingest import MAX_SIZE
+from .jobs import start_worker
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -20,8 +25,20 @@ def create_app(root=None):
     async def lifespan(app):
         app.state.root = root or Path(os.environ.get("SECLOG_DATA", ROOT / "var"))
         app.state.engine = database(app.state.root)
-        yield
-        app.state.engine.dispose()
+        with transaction(app.state.engine) as db:
+            app.state.setup = (
+                None
+                if db.run("SELECT 1 FROM users LIMIT 1").first()
+                else secrets.token_urlsafe(18)
+            )
+        if app.state.setup:
+            print("SecLog · 首次初始化码 / setup code", app.state.setup, flush=True)
+        app.state.worker = start_worker(app.state.engine)
+        try:
+            yield
+        finally:
+            await run_in_threadpool(app.state.worker.shutdown)
+            app.state.engine.dispose()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
@@ -59,6 +76,25 @@ def create_app(root=None):
                     {"detail": "请使用固定长度请求，日志文件上限 20 MiB"}, 413
                 )
         response = await call_next(request)
+        if (
+            400 <= response.status_code < 500
+            and hasattr(request.state, "user")
+            and (request.method == "POST" or response.status_code == 403)
+        ):
+            state = request.app.state
+            actor = request.state.user["name"]
+            route = getattr(request.scope.get("route"), "path", "/api")
+            status = response.status_code
+
+            def record_failure():
+                with transaction(state.engine, True) as db:
+                    audit(db, actor, "请求失败", route, status)
+
+            if request.url.path == "/api/jobs" and status == 409:
+                # The ongoing analysis owns the write lock. Log after it commits.
+                state.worker.submit(record_failure)
+            else:
+                await run_in_threadpool(record_failure)
         response.headers.update(
             {
                 "Cache-Control": "no-store",
@@ -69,6 +105,7 @@ def create_app(root=None):
         )
         return response
 
+    app.include_router(access_router)
     app.include_router(router)
     dist = ROOT / "frontend" / "dist"
     if dist.is_dir():

@@ -1,51 +1,127 @@
-# SecLog · 应急日志工作台
+<p align="center"><img src="frontend/public/shield.svg" width="68" alt="SecLog"></p>
+<h1 align="center">SecLog · 应急日志响应工作台</h1>
 
-从 VideoSecureSystem 离线审计 CSV、Nginx 访问日志、Linux SSH 认证日志和 Windows 安全事件开始，核实可观察到的事实，决定哪些告警值得合并调查，再用带事件引用的结论、模拟处置与复核记录生成 Markdown 或独立 HTML 报告。
+<p align="center">在本机对照应用、网关和主机日志，把可核实的事件整理成一份带证据引用的调查报告。</p>
 
-面向单机单用户的合成数据演练。运行期间无需访问外部服务。不会调用业务系统、阻断访问或更改账号。详见 [方案与开源参照](PLAN.md) 和 [验收记录](VERIFICATION.md)。
+<p align="center">
+  <a href="https://github.com/1t01x1w4/SecLog/actions/workflows/check.yml"><img alt="持续集成" src="https://github.com/1t01x1w4/SecLog/actions/workflows/check.yml/badge.svg?branch=main"></a>
+  <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&amp;logoColor=white">
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&amp;logoColor=white">
+  <img alt="Vue 3" src="https://img.shields.io/badge/Vue-3-42B883?logo=vuedotjs&amp;logoColor=white">
+  <img alt="SQLite WAL" src="https://img.shields.io/badge/SQLite-WAL-154968?logo=sqlite&amp;logoColor=white">
+  <img alt="Docker Compose" src="https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&amp;logoColor=white">
+</p>
 
-## 启动
+<p align="center">
+  <a href="#快速启动">快速启动</a> · <a href="#三分钟演练">三分钟演练</a> · <a href="#实测截图">实测截图</a> · <a href="#规则与权限">规则与权限</a> · <a href="PLAN.md">架构与路线</a> · <a href="VERIFICATION.md">性能实测</a>
+</p>
 
-在项目根目录执行。Windows 推荐 Python 3.12 和 Node.js 24。首次安装依赖需要联网。
+![SecLog 实测安全态势，按来源查看告警、网关关联、日志构成和案件状态](docs/images/overview.png)
+
+## 能查清什么
+
+**应用记录了下载成功，文件真的传完了吗？** 在仓库自带的样例里，[应用事件 503](examples/gateway-audit.csv) 显示 `DOWNLOAD SUCCESS`。[Nginx 第 3 行](examples/nginx-demo.jsonl) 有相同的 `req-503`，却只返回 HTTP 502 和 157 字节。调查员可以把两条记录放进同一条时间线，标明“应用接受了请求，无法确认文件传输完成”，再列出需要补查的证据。
+
+| 调查环节 | 可以做什么 |
+| --- | --- |
+| 接入与校验 | 导入 VideoSecureSystem 审计 CSV、[Nginx](NGINX.md)、[Linux SSH](LINUX.md) 和 [Windows 安全事件](WINDOWS.md)，核对文件摘要、原始位置、重复和拒收原因 |
+| 发现与研判 | 按来源查看安全态势，从待研判数量打开筛选后的告警，核对规则触发条件和上下文 |
+| 关联与建案 | 区分请求级匹配、候选、冲突和未关联，引用原始事件，记录调查结论、证据缺口、模拟处置和复核 |
+| 导出与追溯 | 分页回看案件，导出脱敏 Markdown 或离线 HTML，保留原始批次、规则版本和历史告警 |
+| 本机协作 | 管理账号与角色、配置规则、提交后台分析、查看任务结果和操作审计 |
+
+适合在受信任的单机环境做离线应急演练。示例与截图均使用合成数据。安装完成后，工作台无需外部服务，不会自动封禁账号或修改业务系统。
+
+## 快速启动
+
+### Windows PowerShell
+
+准备 Git、Python 3.12 和 Node.js 24。首次安装依赖需要联网。
 
 ~~~powershell
-Set-Location E:\Github\SecLog
+git clone https://github.com/1t01x1w4/SecLog.git
+Set-Location SecLog
 .\start.ps1 -Setup
 ~~~
 
-以后运行 `.\start.ps1` 即可，修改前端源码后需先运行 `npm --prefix frontend run build`。浏览器访问 [本机工作台](http://127.0.0.1:8765)，终端 Ctrl+C 停止服务。可用 `.\start.ps1 -Port 8766` 改端口。启动自动执行 Alembic 迁移。
+打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)，输入启动终端显示的 **setup code**，自定管理员账号和 12 至 128 个字符的口令。没有默认账号或口令。仅空账号库会生成初始化码，重启后以新码为准。不要公开初始化日志。
 
-也可单独使用 Docker Compose，避免同时占用同一端口。
+之后运行 `.\start.ps1`，按 Ctrl+C 停止。可用 `.\start.ps1 -Port 8766` 改端口。
+
+> **从旧版升级**　先停服备份整个数据目录（默认 `var/`），更新代码后运行 `.\start.ps1 -Setup`。安装脚本会重建前端资源，首次启动会自动迁移到 007。原有案件和告警保留，旧库也需要初始化管理员。接入脚本请同步改用登录会话。
+
+### Docker Compose
+
+在仓库根目录执行，避免与原生启动方式占用同一端口。
 
 ~~~powershell
 docker compose up --build --wait
-docker compose ps
+docker compose logs seclog
 ~~~
 
-使用 `docker compose down` 停止，命名卷保留。容器内 /data 和原生模式的 var/ 是相互独立的数据目录。
-
-## Windows 安全事件与四源对照
-
-在「日志导入」选择 Windows 安全事件，导入导出的 EVTX 或 XML。支持 Security 4624 和 4625。已有安装请先停服备份数据目录，再执行 `.\start.ps1 -Setup` 安装依赖并升级至 006。
-
-四源演练可分别导入「① 应用样例」「② Nginx 样例」「③ Windows 样例」「④ SSH 对照」，分析同一来源 gateway-demo。在告警队列勾选当前 R05、R02 建案。点 00:59:50 核对 Windows 记录 808 的跨源候选，再点 01:00:20 对照应用和网关。详见 [接入契约与预期结果](WINDOWS.md)。
-
-## Linux SSH 认证分析
-
-在「日志导入」选择「SSH 认证」，点击「导入并校验」并分析该批次。打开 R04，核实同一主机与来源 IP 的 5 条失败和 1 条成功上下文。传统 syslog 必须填写年份，跨年文件请分批处理。详见 [Linux 接入说明](LINUX.md)。
-
-## 第二阶段 · Nginx 网关对照
-
-日志导入页分别选择「① 应用样例」和「② Nginx 样例」，各导入一次，保持相同来源。分析后在 R02 中选择 #503，核对应用记录和 HTTP 502。查看 [接入契约、判定规则与样例标注](NGINX.md)。
+从容器日志读取首次初始化码，打开同一本机地址。使用 `docker compose down` 停止并保留命名卷。容器的 `/data` 与原生模式的 `var/` 相互独立。
 
 ## 三分钟演练
 
-1. 在右上角填写操作人。选择「登录与下载」样例，确认来源 vsec-demo 和 Asia/Shanghai，点击「导入并校验」。批次编号可查看摘要、拒收及冲突原因。重复导入时新增应为 0。
-2. 点击批次旁的「分析」更新该来源的告警。队列按 UTC 触发时间倒序排列，可用来源筛选。点击 R01 查看 101–105 的失败记录及上下文 106，点击 R02 核实 107–110。第 106 条不能证明前五次失败属于 U-A。
+1. 以管理员或分析员登录，在「日志导入」选择「登录与下载」样例，确认来源 vsec-demo 和 Asia/Shanghai，点击「导入并校验」。批次编号可查看摘要、拒收及冲突原因。重复导入时新增应为 0。
+2. 点击批次旁的「分析」提交后台任务。停留在任务页，成功后自动进入告警队列。队列按 UTC 触发时间倒序排列，可用来源筛选。点击 R01 查看 101–105 的失败记录及上下文 106，点击 R02 核实 107–110。第 106 条不能证明前五次失败属于 U-A。
 3. 勾选 R01 和 R02，填标题、负责人、关联依据并建立案件。R03 保持待研判。点击时间线事件查看批次、文件摘要和行号。勾选「引用事件」，追加证据缺口和建议任务，再变更为待补证。
 4. 预览报告，核实 4 次请求涉及 3 个不同对象。应用日志无法确认传输完成。导出后与 [手写样本](examples/IR-001.md) 对照。核实自由文本后再分享。
-5. 追加结论，可写「无法确认」。变更为待复核，填写操作人和复核记录，再关闭。重开必须填写理由。任务采用追加记录，建议和模拟执行分开显示。记录执行必须有批准、时间、实际结果和复核依据。
+5. 追加结论，可写「无法确认」。变更为待复核，追加复核记录，再关闭。重开必须填写理由。任务采用追加记录，建议和模拟执行分开显示。记录执行必须有批准、时间、实际结果和复核依据。
 6. 回到日志导入，选择「批准归档」，导入并分析。按 [DEMO-42 工单](examples/DEMO-42.md) 核对相应 R02，填写理由后点「确认正常」。重算保留该决定。
+
+## 实测截图
+
+以下界面由 [Playwright 演练脚本](backend/smoke.py) 在独立数据库中运行 Chrome 实际截取。首页统计覆盖全部演练批次，包含用于验证时间线分页的 105 条记录。只导入网关样例时，请切到 `gateway-demo` 核对结果。
+
+| 规则管理 · 调整多对象下载阈值 | 分析任务 · 对照增量与全量结果 |
+| --- | --- |
+| ![配置 R02](docs/images/rules.png) | ![任务状态与核对条数](docs/images/jobs.png) |
+| **用户权限 · 分配本机角色** | **操作审计 · 核对操作者与结果** |
+| ![用户权限](docs/images/accounts.png) | ![操作审计](docs/images/audit.png) |
+
+<details>
+<summary>展开查看四源案件与离线 HTML 报告</summary>
+
+Windows 成功登录事件 808 附近同时出现 SSH 认证和应用下载。相同出口地址只提供调查线索，需要进一步核对主机和会话。
+
+![四源案件中的 Windows 事件与跨源候选](docs/images/windows.png)
+
+同一案件导出的 HTML 文件可直接离线打开。报告列出 2 条告警快照、12 条主事件和 4 个文件批次。
+
+![离线打开的 IR-004 报告](docs/images/html.png)
+
+</details>
+
+## 四源演练
+
+### Windows 安全事件与四源对照
+
+在「日志导入」选择 Windows 安全事件，导入导出的 EVTX 或 XML。支持 Security 4624 和 4625。
+
+四源演练可分别导入「① 应用样例」「② Nginx 样例」「③ Windows 样例」「④ SSH 对照」，分析同一来源 gateway-demo。在告警队列勾选当前 R05、R02 建案。点 00:59:50 核对 Windows 记录 808 的跨源候选，再点 01:00:20 对照应用和网关。详见 [接入契约与预期结果](WINDOWS.md)。
+
+### Linux SSH 认证分析
+
+在「日志导入」选择「SSH 认证」，点击「导入并校验」并分析该批次。打开 R04，核实同一主机与来源 IP 的 5 条失败和 1 条成功上下文。传统 syslog 必须填写年份，跨年文件请分批处理。详见 [Linux 接入说明](LINUX.md)。
+
+### Nginx 网关对照
+
+日志导入页分别选择「① 应用样例」和「② Nginx 样例」，各导入一次，保持相同来源。分析后在 R02 中选择 #503，核对应用记录和 HTTP 502。查看 [接入契约、判定规则与样例标注](NGINX.md)。
+
+## 规则与权限
+
+| 权限 | 只读用户 | 分析员 | 管理员 |
+| --- | :---: | :---: | :---: |
+| 查看全部来源、事件、告警、案件、规则与任务，下载报告 | ✓ | ✓ | ✓ |
+| 导入、提交分析、重试任务、研判、建案与复核 | — | ✓ | ✓ |
+| 配置规则、管理其他账号、查询操作审计 | — | — | ✓ |
+
+- **账号**　管理员在「用户权限」创建账号、分配角色或停用账号。点击右上角自己的账号可修改口令。修改口令、保存角色或停用账号会撤销该用户的会话。会话有效期 8 小时，单个账号在 5 分钟内验证失败 5 次会暂时限流。
+- **规则**　R01 应用登录、R04 SSH 和 R05 Windows 默认在 5 分钟内累计 5 次失败触发。R02 默认在 10 分钟内请求 3 个不同对象触发。管理员可调整窗口（1 至 1,440 分钟）、阈值（1 至 10,000）和启用状态。R03 文件校验失败按单条触发，仅可启停。
+- **版本**　保存规则会创建全局新版本。到「分析任务」逐一选择标为“待分析”的来源提交任务。下次分析自动全量重算该来源，此前仍可看到上次结果。已建案件继续引用原快照，旧页面并发保存会提示刷新。
+- **任务**　同一来源仅允许一个排队中或运行中的任务。离开页面后分析继续执行，可回看最近 50 项。失败时回滚并允许重试。重启服务会恢复未完成任务，执行前重新检查提交者权限。
+- **审计**　按账号查询登录、账号变更、规则修改、导入、分析、研判、案件流转及报告请求。操作人取自服务端会话。报告请求记录表明有人发起下载或预览，无法证明文件已保存。
 
 ## 大文件与增量分析
 
@@ -54,7 +130,6 @@ docker compose ps
 本地 CLI 可以加 `--large` 导入单个大文件。此模式的上限为 512 MiB、200 万条，终端只显示统计。仍按原文件保存一个批次、连续行号或 Windows 事件序号和 SHA-256。网页与普通 CLI 继续使用 20 MiB、20 万条的默认限制。下面示例用两份合成样例验证同来源补录，写入独立目录。
 
 ~~~powershell
-Set-Location E:\Github\SecLog
 $previousData = $env:SECLOG_DATA
 try {
     $env:SECLOG_DATA = 'var/verification/incremental-example'
@@ -81,41 +156,56 @@ CLI 加 `--full` 可在导入后强制全量分析。API 调用 `POST /api/analy
 
 HTML 按下载时的案件状态生成，时间线统一使用 UTC。报告保留告警版本与历史标记、原始批次位置、文件 SHA-256、候选和冲突依据。两种格式共用脱敏逻辑。导出前请核对所选案件，分享前请人工复查报告中的自由文本和事件编号。
 
-服务启动后也可通过 API 下载。以下示例读取编号 1 的已有案件。
+## 接口与命令行
 
-~~~powershell
-Set-Location E:\Github\SecLog
-Invoke-WebRequest 'http://127.0.0.1:8765/api/cases/1/report.html' -OutFile '.\var\IR-001.html'
+[接口清单](PLAN.md) · [认证与任务测试](backend/tests/test_operations.py) · [调查流程测试](backend/tests/test_api.py)
+
+先在浏览器完成管理员初始化。业务 API 要求登录会话。POST 使用固定 Content-Length 和请求头 `X-SecLog: 1`。以下示例在本机登录，查询态势后退出，需在项目根目录安装开发依赖。
+
+~~~python
+from getpass import getpass
+import httpx2
+
+with httpx2.Client(base_url="http://127.0.0.1:8765/api/", headers={"X-SecLog": "1"}) as client:
+    login = client.post("login", json={"name": input("账号 > "), "password": getpass("口令 > ")})
+    login.raise_for_status()
+    try:
+        result = client.get("overview", params={"source": "gateway-demo"})
+        result.raise_for_status()
+        print(result.json()["links"])
+    finally:
+        client.post("logout", json={}).raise_for_status()
 ~~~
 
-## 命令行与 API
-
-命令行使用同一套解析、存储与规则逻辑。下列操作会在本地库新增样例批次。
-
-~~~powershell
-Set-Location E:\Github\SecLog
-.venv\Scripts\python.exe backend\cli.py examples\vsec-demo.csv --source vsec-demo --timezone Asia/Shanghai
-~~~
-
-HTTP 路由见 [接口清单](PLAN.md)。写入需固定 Content-Length 和请求头 `X-SecLog: 1`。导入表单字段为 file、source、kind，应用和 Linux 另需 timezone。查询示例要求服务已启动。
-
-~~~powershell
-$base = 'http://127.0.0.1:8765/api'
-Invoke-RestMethod "$base/imports"
-Invoke-RestMethod "$base/events?source=vsec-demo&action=DOWNLOAD&page=1&size=15"
-Invoke-RestMethod "$base/alerts?source=vsec-demo&history=true"
-Invoke-RestMethod "$base/cases"
-~~~
-
-事件和告警列表使用 items、total 返回分页结果，时间范围 start、end 需带时区。批次异常见 `GET /api/imports/{id}/issues?page=1`。补充关联用 `POST /api/cases/{id}/alerts`，提交 alert_ids、author 和 reason。完整调用样例在 [接口测试](backend/tests/test_api.py)。
+- `POST /api/imports` 使用 multipart 表单 file、source、kind，应用和 Linux 日志另需 timezone，传统 syslog 还需 year。
+- `POST /api/jobs` 提交 `{"source":"gateway-demo"}`，返回 202 和任务编号。轮询 `GET /api/jobs/{id}` 查看 queued、running、done 或 failed。设置 `"full":true` 强制全量分析。
+- `GET /api/events` 和 `GET /api/alerts` 返回 items、total，筛选时间 start 和 end 需带时区。旧版案件接口仍接受 author 字段，记录时使用登录账号。
+- `backend/cli.py` 直接使用本机数据目录，成功导入和分析以 `[CLI]` 记入审计。它依赖操作系统文件权限，不使用浏览器会话。请限制对数据目录的访问。
 
 ## 安全与运维边界
 
-- 仅在受信任的单人设备上运行，保持回环绑定。操作人可编辑，缺少身份认证、角色隔离和防篡改审计。请求来源检查不能防止本机其他进程访问。不要做公网转发或对接生产库。
-- 接受 UTF-8 审计 CSV（可选 request_id 末列）、Nginx JSON Lines / combined 以及 Linux SSH 认证文本，每条记录一行。来源实例的原始时区必须已知。默认文件上限 20 MiB，单批最多 20 万条，单行 16 KiB。Windows EVTX 和 XML 也受文件大小和记录数限制，按事件序号定位。拒收与冲突不参与检测。原始文件包括坏行和明细，会明文保留在本地。
-- 原生数据目录默认为 var/，可在启动前设置 SECLOG_DATA 到受限路径。停止服务后将数据库和原始文件一起备份及恢复。没有自动清理策略，需自行安排留存和删除。报告按需生成，下载文件由浏览器管理。
-- 在报告中按本次导出替换账号、IP 和对象，保留来源、原事件 ID、时间、人员标签和调查文本。自动替换无法覆盖所有敏感内容。文件摘要只能用于比对副本。
-- 增量检查按来源记录处理进度，仅支持通过导入流程追加事件。直接改库或删除事件会破坏进度和快照的一致性。SQLite 单写事务仍需串行等待。整案导出先汇总统计与脱敏词，再逐行生成。大量不同标识会占用临时磁盘。下载期间读事务可能延迟写入。超大 HTML 文件离线打开时，浏览器仍需为整份文档分配内存。建议优先导出 Markdown。
+- 只在受信任设备上运行，保持回环绑定和单个服务进程。角色按操作划分，所有已登录账号可读同一批数据，包括下载报告。没有按案件隔离、独立防篡改审计或自动留存清理。不要转发到公网。
+- 使用随机盐和 scrypt 保存口令校验值。会话 Cookie 设置 HttpOnly 和 SameSite=Strict，数据库只保存令牌摘要。请保护终端日志、数据目录和备份，避免让无关人员接触初始化码。
+- 原件、坏行和调查明细会明文保留在本机。可用 `SECLOG_DATA` 设置独立受限目录。停止服务后一起备份数据库、WAL 相关文件和原件。文件 SHA-256 用于核对副本。
+- 仅通过导入流程追加事件。直接改库会破坏进度和快照。SQLite WAL 支持分析期间读取已提交数据，其他写入仍可能等待。后台任务由进程内单个工作线程执行，不支持多进程共享任务库。
+- 导出时替换账号、IP 和对象，来源、原事件 ID、人员标签和调查文本仍可能包含敏感信息。分享前务必人工复查。大案导出会使用临时磁盘，长读事务可能使 WAL 增长。浏览器打开超大 HTML 需要额外内存，建议优先导出 Markdown。
+
+## 本地验证
+
+完成 Windows 安装后，在项目根目录执行。脚本使用临时数据库，浏览器截图写入 `var/verification/`。
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install -r backend/dev.txt
+.\.venv\Scripts\ruff.exe check backend
+.\.venv\Scripts\ruff.exe format --check backend
+npm --prefix frontend run build
+Push-Location backend
+try { ..\.venv\Scripts\python.exe -m pytest -q } finally { Pop-Location }
+.\.venv\Scripts\python.exe -m playwright install chromium
+.\.venv\Scripts\python.exe backend/smoke.py
+~~~
+
+[性能复测](VERIFICATION.md)另列出四源百万条导入、增量分析与整案导出的命令和测量口径。
 
 ## 代码入口
 
@@ -133,4 +223,6 @@ Invoke-RestMethod "$base/cases"
 | backend/app/snapshots.py | 批量保存新快照，复用既有告警，更新变化的关联 |
 | backend/app/reports.py、report_data.py、report.*.j2 | 整案统计、脱敏和 Markdown、HTML 分段导出 |
 | backend/app/main.py、api.py | 本机请求限制、路由和静态资源 |
-| frontend/src | 四个业务视图、公用证据时间线与 API 类型 |
+| backend/app/access.py、operations.py | 认证、权限、审计、规则配置和态势聚合 |
+| backend/app/policy.py、jobs.py | 规则版本查询、持久化分析任务与启动恢复 |
+| frontend/src | Vue 工作台、证据时间线、管理页面和 API 类型 |

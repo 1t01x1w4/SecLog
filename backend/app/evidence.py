@@ -1,17 +1,31 @@
 from collections import defaultdict
 from typing import Annotated
 
-from fastapi import Depends, Query, Request
+from fastapi import Depends, HTTPException, Query, Request
 
+from .access import audit, identity
 from .correlation import enrich
 from .db import Store, transaction
-from .detection import RULES
 from .peers import attach_peers
 
 
 def session(request: Request):
     with transaction(request.app.state.engine, request.method == "POST") as db:
+        if request.method == "POST":
+            user = identity(db, request)
+            if not user or user["role"] != request.state.user["role"]:
+                raise HTTPException(403, "登录状态已变化")
+            db.actor = user["name"]
+            db.target = request.url.path
         yield db
+        if request.method == "POST":
+            audit(
+                db,
+                db.actor,
+                request.scope["endpoint"].__name__,
+                db.target,
+                202 if request.url.path == "/api/jobs" else 200,
+            )
 
 
 DB = Annotated[Store, Depends(session, scope="function")]
@@ -19,11 +33,6 @@ DB = Annotated[Store, Depends(session, scope="function")]
 
 def alert(db, aid):
     return db.one("SELECT * FROM alerts WHERE id=?", aid)
-
-
-def describe(row):
-    title, hint, _ = RULES[row["rule"]]
-    return dict(**row, title=title, hint=hint)
 
 
 Page = Annotated[int, Query(ge=1, le=10000000)]

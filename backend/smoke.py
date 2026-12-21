@@ -1,6 +1,7 @@
 """使用独立数据库、本机随机端口与全新浏览器上下文演练。"""
 
 import os
+import secrets
 import socket
 import tempfile
 import threading
@@ -25,7 +26,7 @@ def exercise(page, output):
         page.get_by_label("下一状态").select_option(label=status)
         fill("变更理由", reason)
         click("确认变更")
-        expect(page.locator("h2").first).to_contain_text(status)
+        expect(page.locator("main h2").first).to_contain_text(status)
 
     def note(kind, text):
         page.get_by_label("记录类型").select_option(label=kind)
@@ -65,10 +66,10 @@ def exercise(page, output):
     )
     page.reload()
     click("案件工作台")
-    expect(page.locator("h2").first).to_contain_text("待补证")
+    expect(page.locator("main h2").first).to_contain_text("待补证")
     note("结论", "无法确认未授权访问，已记录证据缺口")
     move("待复核", "请复核证据范围")
-    fill("当前操作人", "演练复核员")
+
     note("复核", "已核对原始事件，结论保留不确定性")
     move("已关闭", "复核完成，保留记录")
     click("日志导入")
@@ -321,6 +322,68 @@ def exercise_pages(page, url, output):
         )
 
 
+def exercise_operations(page, output):
+    def click(name):
+        page.get_by_role("button", name=name, exact=True).click()
+
+    def capture(name):
+        page.screenshot(path=output / (name + ".png"), full_page=True)
+
+    page.set_viewport_size({"width": 1440, "height": 940})
+    click("安全态势")
+    expect(page.get_by_role("heading", name="最新告警")).to_be_visible()
+    assert page.locator("nav").evaluate(
+        "n => new Set([...n.children].map(b => b.offsetTop)).size === 1"
+    )
+    capture("overview")
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.set_viewport_size({"width": 1440, "height": 940})
+    page.get_by_label("来源实例").select_option("gateway-demo")
+    expect(page.locator(".donut")).to_have_text("7")
+    page.get_by_title("查看当前告警").click()
+    expect(page.get_by_label("来源实例")).to_have_value("gateway-demo")
+    click("分析任务")
+    expect(page.locator("tbody").first).to_contain_text("全量分析")
+    page.get_by_label("分析来源").select_option("gateway-demo")
+    capture("jobs")
+    click("规则管理")
+    click("配置 R02")
+    capture("rules")
+    page.get_by_label("不同对象数").fill("4")
+    click("保存版本")
+    expect(page.locator(".rule-line").nth(1)).to_contain_text("至少 4")
+    click("用户权限")
+    page.get_by_label("账号", exact=True).fill("演练观察员")
+    password = secrets.token_urlsafe()
+    page.get_by_label("初始口令").fill(password)
+    click("创建账号")
+    expect(page.locator("tbody")).to_contain_text("演练观察员")
+    page.locator(".el-message").last.wait_for(state="hidden", timeout=7500)
+    expect(page.get_by_label("初始口令")).to_have_value("")
+    capture("accounts")
+    click("操作审计")
+    expect(page.locator("tbody")).to_contain_text("更新规则")
+    page.locator(".el-message").last.wait_for(state="hidden", timeout=7500)
+    capture("audit")
+    click("退出登录")
+    page.get_by_label("账号", exact=True).fill("演练观察员")
+    page.get_by_label("口令", exact=True).fill(password)
+    click("登录")
+    expect(page.locator("nav")).to_be_visible()
+    expect(page.locator("nav")).not_to_contain_text("用户权限")
+    click("日志导入")
+    expect(page.get_by_text("当前账号仅可查阅日志与证据。")).to_be_visible()
+    expect(page.get_by_role("button", name="导入并校验")).to_have_count(0)
+    click("修改口令")
+    replacement = secrets.token_urlsafe()
+    page.get_by_label("当前口令").fill(password)
+    page.get_by_label("新口令", exact=True).fill(replacement)
+    page.get_by_label("确认新口令").fill(replacement)
+    click("保存并退出")
+    expect(page.get_by_role("heading", name="登录工作台")).to_be_visible()
+
+
 def run():
     output = ROOT / "var" / "verification"
     output.mkdir(parents=True, exist_ok=True)
@@ -330,9 +393,8 @@ def run():
         sync_playwright() as p,
     ):
         sock.bind(("127.0.0.1", 0))
-        server = uvicorn.Server(
-            uvicorn.Config(create_app(Path(tmp)), log_level="error")
-        )
+        app = create_app(Path(tmp))
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
         thread = threading.Thread(
             target=server.run, kwargs={"sockets": [sock]}, daemon=True
         )
@@ -363,8 +425,14 @@ def run():
             page.goto(f"http://127.0.0.1:{sock.getsockname()[1]}/")
             try:
                 url = page.url
+                page.get_by_label("初始化码").fill(app.state.setup)
+                page.get_by_label("账号", exact=True).fill("值班分析员")
+                page.get_by_label("口令", exact=True).fill(secrets.token_urlsafe())
+                page.get_by_role("button", name="创建管理员并登录").click()
+                page.get_by_role("button", name="日志导入", exact=True).click()
                 exercise(page, output)
                 exercise_pages(page, url, output)
+                exercise_operations(page, output)
                 assert not errors, errors
             except Exception:
                 print(errors, page.locator("body").inner_text()[:550])

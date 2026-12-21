@@ -1,10 +1,7 @@
 import hashlib
 from io import BytesIO
 
-import pytest
-from fastapi.testclient import TestClient
-
-from app.main import ROOT, create_app
+from app.main import ROOT
 from app.nginx import parse_access
 
 EX = ROOT / "examples"
@@ -12,14 +9,6 @@ APP = (EX / "gateway-audit.csv").read_bytes()
 NGINX = (EX / "nginx-demo.jsonl").read_bytes()
 LEGACY = (EX / "vsec-demo.csv").read_bytes()
 COMBINED = (EX / "nginx-combined.txt").read_bytes()
-
-
-@pytest.fixture
-def client(tmp_path):
-    with TestClient(
-        create_app(tmp_path), base_url="http://localhost", headers={"X-SecLog": "1"}
-    ) as c:
-        yield c
 
 
 def upload(c, data, source="demo", kind="nginx"):
@@ -183,7 +172,7 @@ def test_legacy_schema_upgrade(tmp_path):
     with engine.connect() as conn:
         assert (
             conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar()
-            == "006"
+            == "007"
         )
         assert conn.exec_driver_sql("SELECT source,kind FROM imports").one() == (
             "legacy",

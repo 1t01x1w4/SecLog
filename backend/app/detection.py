@@ -13,12 +13,12 @@ VERSION = "1.0"
 RULES = {
     "R01": (
         "登录失败集中",
-        "5 分钟内同 IP 至少 5 次登录失败。成功登录仅作上下文，不能据此认定身份。",
+        "{minutes} 分钟内同 IP 至少 {threshold} 次登录失败。成功登录仅作上下文，不能据此认定身份。",
         "中",
     ),
     "R02": (
         "多对象下载请求",
-        "10 分钟内同账号请求至少 3 个不同对象。需核实授权和传输结束记录。",
+        "{minutes} 分钟内同账号请求至少 {threshold} 个不同对象。需核实授权和传输结束记录。",
         "高",
     ),
     "R03": (
@@ -28,12 +28,12 @@ RULES = {
     ),
     "R04": (
         "SSH 认证失败集中",
-        "同一主机、同一来源 IP 在 5 分钟内至少 5 次 SSH 认证失败。触发后 10 分钟的成功认证只作上下文，需核对账号与授权。",
+        "同一主机、同一来源 IP 在 {minutes} 分钟内至少 {threshold} 次 SSH 认证失败。触发后 10 分钟的成功认证只作上下文，需核对账号与授权。",
         "中",
     ),
     "R05": (
         "Windows 网络登录失败集中",
-        "同一计算机、同一来源 IP 和同一登录类型（3 或 10），5 分钟内至少 5 条 4625。触发后 10 分钟的 4624 仅作上下文。",
+        "同一计算机、同一来源 IP 和同一登录类型（3 或 10），{minutes} 分钟内至少 {threshold} 条 4625。触发后 10 分钟的 4624 仅作上下文。",
         "中",
     ),
 }
@@ -62,7 +62,7 @@ def classify(event, address=usable_address):
     return "", "", peer
 
 
-def spans(rows):
+def spans(rows, settings=None):
     """Ordered (rule, group, timestamp, source ID, object) rows, without context.
 
     The K most recent distinct objects suffice for the threshold decision:
@@ -70,8 +70,15 @@ def spans(rows):
     repeated requests and very long runs don't accumulate in Python.
     """
     for (rule, group), items in groupby(rows, key=lambda r: (r[0], r[1])):
-        threshold = 3 if rule == "R02" else 5
-        width = timedelta(minutes=10 if rule == "R02" else 5)
+        if settings:
+            config = settings[rule]
+            if not config["enabled"]:
+                continue
+            threshold = config["threshold"]
+            width = timedelta(minutes=config["minutes"])
+        else:
+            threshold = 3 if rule == "R02" else 5
+            width = timedelta(minutes=10 if rule == "R02" else 5)
         recent = OrderedDict()
         active = last = None
         for _, _, stamp, eid, obj in items:

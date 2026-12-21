@@ -64,4 +64,4 @@ Remove-Item Env:SECLOG_DATA
 | GET /api/events | 可按 request_id 精确查询。gateway 是当前分析的网关对照列表 |
 | GET /api/alerts/{id}、GET /api/cases/{id} | events 内的 gateway 保留告警快照，按 alert_id 区分版本 |
 
-写入接口沿用 X-SecLog 请求头和同源限制。工作台、CLI 与容器均只做离线批处理。
+业务 API 需要[登录会话](README.md#接口与命令行)。写入接口沿用 X-SecLog 请求头和同源限制。工作台、CLI 与容器均只做离线批处理。

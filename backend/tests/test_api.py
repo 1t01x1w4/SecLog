@@ -1,18 +1,7 @@
-import pytest
-from fastapi.testclient import TestClient
-
-from app.main import ROOT, create_app
+from app.main import ROOT
 
 DEMO = (ROOT / "examples/vsec-demo.csv").read_bytes()
 SIGN = {"author": "分析员", "reason": "核对演练工单"}
-
-
-@pytest.fixture
-def client(tmp_path):
-    with TestClient(
-        create_app(tmp_path), base_url="http://localhost", headers={"X-SecLog": "1"}
-    ) as c:
-        yield c
 
 
 def upload(c, data=DEMO, source="demo", tz="Asia/Shanghai"):

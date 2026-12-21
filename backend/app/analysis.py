@@ -9,6 +9,7 @@ from .correlation import correlate
 from .detection import VERSION, classify
 from .peers import WINDOW as PEER_WINDOW
 from .peers import build_peers, usable_address
+from .policy import policies, revision
 from .snapshots import blocks, save_alerts
 
 REVISION = VERSION + "/links-1"
@@ -190,7 +191,10 @@ def analyze(db, source, *, full=False):
         coalesce((SELECT max(id) FROM gateway WHERE source=?),0)""",
         (source, source),
     ).one()
-    compatible = prior is not None and prior["revision"] == REVISION
+    settings = policies(db)
+    versions = {key: item["version"] for key, item in settings.items()}
+    active = revision(REVISION, settings)
+    compatible = prior is not None and prior["revision"] == active
     incremental = compatible and not full
     if incremental:
         summary = json.loads(prior["summary"])
@@ -198,10 +202,11 @@ def analyze(db, source, *, full=False):
             db.run(
                 "UPDATE imports SET analyzed=1 WHERE source=? AND analyzed=0", (source,)
             )
+            summary["rule_versions"] = versions
             return dict(summary, mode="unchanged", scanned=0, added=0, superseded=0)
         mark_affected(db, source, prior["event_id"], prior["gateway_id"])
     else:
-        if not compatible:
+        if not prior or prior["revision"].split("/rules-")[0] != REVISION:
             backfill(db, source, prior is not None)
         summary = {
             "version": VERSION,
@@ -211,6 +216,7 @@ def analyze(db, source, *, full=False):
             ),
             "events_with_peers": 0,
         }
+    summary["rule_versions"] = versions
     kinds = {
         r[0]
         for r in db.run(
@@ -229,14 +235,16 @@ def analyze(db, source, *, full=False):
         high[1] > 0,
         kinds - {"nginx"},
     )
-    added, superseded = save_alerts(db, source, incremental, summary["counts"])
+    added, superseded = save_alerts(
+        db, source, incremental, summary["counts"], settings
+    )
     if incremental:
         db.run("DROP TABLE dirty_groups")
         db.run("DROP TABLE affected")
     db.run(
         """INSERT INTO analysis_state VALUES(?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET
         revision=excluded.revision,event_id=excluded.event_id,gateway_id=excluded.gateway_id,summary=excluded.summary""",
-        (source, REVISION, *high, json.dumps(summary)),
+        (source, active, *high, json.dumps(summary)),
     )
     db.run("UPDATE imports SET analyzed=1 WHERE source=? AND analyzed=0", (source,))
     return dict(

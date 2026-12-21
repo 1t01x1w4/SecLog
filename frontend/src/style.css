@@ -101,12 +101,6 @@ nav button:hover {
 .operator {
   margin-left: auto;
 }
-.operator input {
-  color: #eef7f6;
-  width: 112px;
-  background: #203e47;
-  border-color: #49616b;
-}
 .row {
   flex-wrap: wrap;
 }

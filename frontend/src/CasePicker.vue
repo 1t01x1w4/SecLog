@@ -13,7 +13,7 @@ import { cases, selected, view } from "./api";
     ><slot />
   </div>
   <section class="empty" v-else>
-    暂无案件。<button class="link" @click="view = 1">前往告警队列</button
+    暂无案件。<button class="link" @click="view = 'alerts'">前往告警队列</button
     >，勾选相关告警并填写关联依据。
   </section>
 </template>

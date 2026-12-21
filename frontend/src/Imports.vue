@@ -19,7 +19,7 @@ import {
   batches,
   refresh,
   busy,
-  view,
+  readonlyUser,
   perform,
   query,
   failure,
@@ -148,51 +148,9 @@ async function show(b: Batch, p: number) {
   issuePage.value = p;
   issues.value = await api("imports/" + b.id + "/issues?page=" + p);
 }
-const modeNames = {
-  full: "全量分析",
-  incremental: "增量分析",
-  unchanged: "没有新增事件",
-};
+import { submitJob } from "./jobs";
 function analyze(name: string, full = false) {
-  perform(async () => {
-    const r = await api<{
-      mode: keyof typeof modeNames;
-      scanned: number;
-      events_with_peers: number;
-      counts: Record<string, number>;
-      added: number;
-      superseded: number;
-      correlations: Record<string, number>;
-    }>("analyses", { source: name, full });
-    await refresh();
-    ElMessage.success({
-      message:
-        modeNames[r.mode] +
-        " · 本次核对 " +
-        r.scanned +
-        " 条主事件 · 来源合计 " +
-        Object.entries(r.counts)
-          .map(([k, v]) => k + " · " + v)
-          .join(" / ") +
-        "，新增 " +
-        r.added +
-        "，转历史 " +
-        r.superseded +
-        " · 网关匹配 " +
-        r.correlations.matched +
-        "，候选 " +
-        r.correlations.candidate +
-        "，冲突 " +
-        r.correlations.conflict +
-        "，未关联 " +
-        r.correlations.unmatched +
-        " · 有跨源候选的事件 " +
-        r.events_with_peers +
-        " 条",
-      duration: 5000,
-    });
-    view.value = 1;
-  });
+  perform(() => submitJob(name, full));
 }
 function switchEvents(next: Log["kind"]) {
   gatewayTab.value = false;
@@ -215,7 +173,8 @@ onMounted(() => search(1).catch(failure));
   <div class="import-grid">
     <section>
       <h2><FolderInput />导入审计日志</h2>
-      <form @submit.prevent="upload">
+      <p v-if="readonlyUser">当前账号仅可查阅日志与证据。</p>
+      <form v-else @submit.prevent="upload">
         <label
           >日志类型<select v-model="kind" @change="clearFile">
             <option value="audit">应用审计 CSV</option>
@@ -349,7 +308,11 @@ onMounted(() => search(1).catch(failure));
               <td>{{ b.conflicts }}</td>
               <td>{{ b.ignored }}</td>
               <td>
-                <button @click="analyze(b.source)" :disabled="busy">
+                <button
+                  v-if="!readonlyUser"
+                  @click="analyze(b.source)"
+                  :disabled="busy"
+                >
                   <Play />{{ b.analyzed ? "检查更新" : "分析" }}
                 </button>
               </td>
@@ -368,7 +331,11 @@ onMounted(() => search(1).catch(failure));
         ><code>SHA-256 · {{ focus.sha256 }}</code>
         <div class="row">
           <button :disabled="busy" @click="verify(focus.id)">校验副本</button
-          ><button :disabled="busy" @click="analyze(focus.source, true)">
+          ><button
+            v-if="!readonlyUser"
+            :disabled="busy"
+            @click="analyze(focus.source, true)"
+          >
             全量重算</button
           ><span
             role="status"

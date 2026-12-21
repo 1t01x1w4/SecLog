@@ -4,6 +4,7 @@ import { ElMessage, ElPagination } from "element-plus";
 import {
   api,
   author,
+  readonlyUser,
   busy,
   perform,
   failure,
@@ -11,6 +12,7 @@ import {
   refresh,
   cases,
   view,
+  takeAlertFilters,
   selected,
   stamp,
   type Alert,
@@ -19,8 +21,7 @@ import {
 } from "./api";
 import Evidence from "./Evidence.vue";
 const filters = reactive({
-  source: "",
-  status: "",
+  ...takeAlertFilters(),
   rule: "",
   start: "",
   end: "",
@@ -82,7 +83,7 @@ function build() {
         }));
     await refresh();
     selected.value = c.id;
-    view.value = 2;
+    view.value = "cases";
   });
 }
 </script>
@@ -144,7 +145,9 @@ function build() {
                 v-model="checked"
                 :value="a.id"
                 :disabled="
-                  !a.current || ['正常业务', '已建案'].includes(a.status)
+                  readonlyUser ||
+                  !a.current ||
+                  ['正常业务', '已建案'].includes(a.status)
                 "
               />
             </td>
@@ -227,7 +230,12 @@ function build() {
           {{ r.reason }}
         </p>
         <template
-          v-if="focus.current && focus.status !== '已建案' && !checked.length"
+          v-if="
+            !readonlyUser &&
+            focus.current &&
+            focus.status !== '已建案' &&
+            !checked.length
+          "
         >
           <textarea
             v-model.trim="reason"

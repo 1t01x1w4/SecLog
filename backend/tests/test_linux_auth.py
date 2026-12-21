@@ -2,21 +2,12 @@ import hashlib
 from io import BytesIO
 
 import pytest
-from fastapi.testclient import TestClient
 
 from app.linux_auth import parse_linux
-from app.main import ROOT, create_app
+from app.main import ROOT
 
 DATA = (ROOT / "examples/linux-auth.txt").read_bytes()
 FAIL = DATA.splitlines()[1]
-
-
-@pytest.fixture
-def client(tmp_path):
-    with TestClient(
-        create_app(tmp_path), base_url="http://localhost", headers={"X-SecLog": "1"}
-    ) as c:
-        yield c
 
 
 def upload(c, data=DATA, year=2026, source="demo"):

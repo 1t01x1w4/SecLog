@@ -1,3 +1,4 @@
+import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from itertools import chain, islice
@@ -8,6 +9,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi import HTTPException
 from sqlalchemy import URL, create_engine, event
+from sqlalchemy.exc import OperationalError
 
 
 def now():
@@ -33,6 +35,7 @@ def database(root):
         "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
     )
     with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA journal_mode=WAL")
         # SQLite's legacy transaction mode does not start a transaction for DDL.
         # Keep index replacement, backfill and Alembic's revision update atomic.
         conn.exec_driver_sql("BEGIN IMMEDIATE")
@@ -42,15 +45,25 @@ def database(root):
 
 
 @contextmanager
-def transaction(engine, write=False):
+def transaction(engine, write=False, *, wait_for_writer=False):
     with engine.begin() as conn:
-        conn.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
+        while True:
+            try:
+                conn.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
+                break
+            except OperationalError as exc:
+                if getattr(exc.orig, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                    raise
+                # Only retry before any business statements have been executed.
+                if not wait_for_writer:
+                    raise HTTPException(503, "数据写入繁忙，请稍后重试") from exc
         yield Store(conn)
 
 
 class Store:
     def __init__(self, conn):
         self.run = conn.exec_driver_sql
+        self.actor = None
 
     def rows(self, sql, *args):
         return [dict(r) for r in self.run(sql, args).mappings()]

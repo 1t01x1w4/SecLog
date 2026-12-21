@@ -1,24 +1,14 @@
 import re
 
-import pytest
-from fastapi.testclient import TestClient
 from sqlalchemy import event
 
 from app import bulk
 from app.db import transaction
 from app.ingest import HEADER
-from app.main import ROOT, create_app
+from app.main import ROOT
 
 SIGN = {"author": "分析员", "reason": "核对演练"}
 CREATE = {**SIGN, "owner": "值班员", "title": "定位 OBJ-4201", "alert_ids": [1]}
-
-
-@pytest.fixture
-def client(tmp_path):
-    with TestClient(
-        create_app(tmp_path), base_url="http://localhost", headers={"X-SecLog": "1"}
-    ) as c:
-        yield c
 
 
 def upload(client, data):
@@ -114,7 +104,7 @@ def test_backfill_deduplicates_existing_case_and_keeps_trigger_role(tmp_path):
     from alembic.config import Config
     from sqlalchemy import create_engine
 
-    from app.batches import analyze, import_file
+    from app.batches import import_file
     from app.cases import detail
     from app.db import database
     from app.evidence import rebuild_timeline
@@ -128,7 +118,11 @@ def test_backfill_deduplicates_existing_case_and_keeps_trigger_role(tmp_path):
             command.upgrade(config, "005")
         import_file(engine, tmp_path, BytesIO(sample(53)), "demo", "UTC")
         with transaction(engine, True) as db:
-            analyze(db, "demo")
+            db.run("""INSERT INTO alerts(source,rule,version,group_key,start_at,end_at,trigger_id,triggered_at,severity,fingerprint,snapshot)
+                VALUES('demo','R02','1.0','bench-user','start','end','E00002','stamp','高','legacy','original')""")
+            db.run(
+                "INSERT INTO alert_events(alert_id,event_id,role) SELECT 1,id,'触发' FROM events"
+            )
             db.run(
                 """INSERT INTO cases(title,owner,source,created_at) VALUES ('legacy','test','demo','2026-11-01')"""
             )

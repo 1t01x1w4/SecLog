@@ -25,6 +25,8 @@ try {
 
 ## 导入契约
 
+业务 API 需要[登录会话](README.md#接口与命令行)，写入另需 `X-SecLog: 1`。
+
 - POST /api/imports 使用 multipart 字段 file、source、kind=windows。按文件签名选择二进制 EVTX 或 XML。XML 支持单个 Event 或 Events 下多个 Event，使用标准事件命名空间或无命名空间。默认每个批次最多 20 MiB、20 万条记录。Windows 的 row_no 从 1 开始，表示文件内事件顺序，包含忽略和拒收的位置。
 - 仅索引 Security 通道、Microsoft-Windows-Security-Auditing 提供程序下的 [4624 登录成功](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4624) 与 [4625 登录失败](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4625)。其他事件计入忽略。使用目标账号与域、目标计算机、登录类型、认证包、来源 IP 和端口、失败状态。无来源 IP 的事件仍可检索。
 - SystemTime 须带时区，时间统一转 UTC，分析精度为微秒。计算机名小写化，IPv4 映射地址转 IPv4。来源实例内按主机及 EventRecordID 去重，内容比较包含事件码、时间和命名数据字段。相同 ID 内容变化记冲突，保留首次记录。日志清除或主机重建造成编号复用时请核对原文件与采集周期。

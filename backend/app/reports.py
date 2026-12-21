@@ -4,12 +4,13 @@ from contextlib import closing
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from fastapi.responses import Response, StreamingResponse
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 
+from .access import audit
 from .cases import case_info
-from .db import Store
+from .db import Store, transaction
 from .evidence import case_total, session
 from .report_data import formatters, main_rows, summarize, windows_rows
 
@@ -96,12 +97,24 @@ def download(db, case, *, html=False):
     )
 
 
-def html_report(cid: int, db: ReportDB):
-    return download(db, case_info(db, cid), html=True)
-
-
-def report(cid: int, db: ReportDB, preview: bool = False):
+def report_case(cid, db, request, preview=False):
     case = case_info(db, cid)
+    with transaction(request.app.state.engine, True) as log:
+        audit(
+            log,
+            request.state.user["name"],
+            "预览报告" if preview else "请求报告",
+            request.url.path,
+        )
+    return case
+
+
+def html_report(cid: int, db: ReportDB, request: Request):
+    return download(db, report_case(cid, db, request), html=True)
+
+
+def report(cid: int, db: ReportDB, request: Request, preview: bool = False):
+    case = report_case(cid, db, request, preview)
     if preview and (total := case_total(db, cid)) > PREVIEW_SIZE:
         # Preview has no free text, identifiers of people, or mutable links.
         lines = [

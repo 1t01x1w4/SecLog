@@ -87,7 +87,7 @@ def record_review(db, aid, body, status):
         "INSERT INTO reviews(alert_id,status,author,recorded_at,reason) VALUES(?,?,?,?,?)",
         aid,
         status,
-        body.author,
+        db.actor or body.author,
         now(),
         body.reason,
     )
@@ -155,7 +155,7 @@ def link(db, cid, body):
         db,
         cid,
         "关联",
-        body.author,
+        db.actor or body.author,
         f"告警 {', '.join(map(str, body.alert_ids))} · {body.reason}",
     )
     rebuild_timeline(db, cid)
@@ -172,6 +172,7 @@ def create(body: Create, db: DB):
         source,
         now(),
     )
+    db.target = f"/api/cases/{cid}"
     return link(db, cid, body)
 
 
@@ -193,6 +194,7 @@ def append(cid: int, body: Entry, db: DB, page: Page = 1, size: Size = 50):
         )
     if body.kind == "复核":
         require(case["status"] == "待复核", "请先提交复核")
+    db.target = f"/api/cases/{cid}/entries · {body.kind}"
     task = body.task
     require((body.kind == "任务") == bool(task), "任务字段不完整或类型不符")
     if task and (task.executed_at or task.result):
@@ -214,7 +216,7 @@ def append(cid: int, body: Entry, db: DB, page: Page = 1, size: Size = 50):
         db,
         cid,
         body.kind,
-        body.author,
+        db.actor or body.author,
         body.content,
         body.event_id,
         task.model_dump_json() if task else None,
@@ -235,6 +237,13 @@ def transition(cid: int, body: Transition, db: DB, page: Page = 1, size: Size = 
             "需对当前证据填写结论",
         )
         require(history[-1]["kind"] == "复核", "请先对本轮最新记录进行复核")
+    db.target = f"/api/cases/{cid} · {old} → {body.status}"
     db.run("UPDATE cases SET status=? WHERE id=?", (body.status, cid))
-    log(db, cid, "流转", body.author, f"{old} → {body.status} · {body.reason}")
+    log(
+        db,
+        cid,
+        "流转",
+        db.actor or body.author,
+        f"{old} → {body.status} · {body.reason}",
+    )
     return detail(cid, db, page, size)

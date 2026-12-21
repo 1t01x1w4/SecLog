@@ -1,17 +1,33 @@
+import json
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Form, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from pydantic import BaseModel, Field
 
+from .access import authorize
 from .batches import analyze, import_file, verify_file
 from .cases import router as case_router
 from .correlation import enrich
-from .evidence import DB, Page, Size, alert, describe, timeline
+from .db import transaction
+from .evidence import DB, Page, Size, alert, timeline
+from .jobs import enqueue, ensure_idle, run_job
+from .operations import router as ops_router
 from .peers import attach_peers
+from .policy import describe_rule
 from .reports import html_report, report
 
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
+router.include_router(ops_router)
 router.include_router(case_router)
 router.get("/cases/{cid}/report.md")(report)
 router.get("/cases/{cid}/report.html")(html_report)
@@ -35,7 +51,14 @@ def upload(
     state = request.app.state
     try:
         return import_file(
-            state.engine, state.root, file.file, source, timezone, kind, year
+            state.engine,
+            state.root,
+            file.file,
+            source,
+            timezone,
+            kind,
+            year,
+            request=request,
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
@@ -67,7 +90,47 @@ def issues(bid: int, db: DB, page: Page = 1):
 
 @router.post("/analyses")
 def recalculate(body: Analysis, db: DB):
+    db.target = body.source
     return analyze(db, body.source, full=body.full)
+
+
+def available_source(body: Analysis, request: Request):
+    # Check a WAL read snapshot first. Waiting on the worker's write lock could
+    # turn a duplicate click into a new job after the original one completes.
+    with transaction(request.app.state.engine) as db:
+        ensure_idle(db, body.source)
+    return body
+
+
+@router.post("/jobs", status_code=202)
+def submit(
+    body: Annotated[Analysis, Depends(available_source)],
+    db: DB,
+    request: Request,
+    background: BackgroundTasks,
+):
+    job = enqueue(db, body)
+    state = request.app.state
+    background.add_task(state.worker.submit, run_job, state.engine, job["id"])
+    return job
+
+
+def job_details(row):
+    if row["result"]:
+        row["result"] = json.loads(row["result"])
+    return row
+
+
+@router.get("/jobs")
+def jobs(db: DB):
+    return [
+        job_details(r) for r in db.rows("SELECT * FROM jobs ORDER BY id DESC LIMIT 50")
+    ]
+
+
+@router.get("/jobs/{num}")
+def job(num: int, db: DB):
+    return job_details(db.one("SELECT * FROM jobs WHERE id=?", num))
 
 
 def filtered(db, table, filters, stamp, start, end, page, size):
@@ -207,14 +270,15 @@ def queue(
         page,
         size,
     )
-    result["items"] = [describe(a) for a in result["items"]]
+    hints = {}
+    result["items"] = [describe_rule(db, a, hints) for a in result["items"]]
     return result
 
 
 @router.get("/alerts/{aid}")
 def evidence(aid: int, db: DB, page: Page = 1, size: Size = 50):
     return dict(
-        **describe(alert(db, aid)),
+        **describe_rule(db, alert(db, aid)),
         **timeline(db, aid=aid, page=page, size=size),
         reviews=db.rows("SELECT * FROM reviews WHERE alert_id=? ORDER BY id", aid),
     )
