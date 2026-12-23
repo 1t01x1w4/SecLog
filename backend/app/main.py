@@ -79,11 +79,20 @@ def create_app(root=None):
         if (
             400 <= response.status_code < 500
             and hasattr(request.state, "user")
-            and (request.method == "POST" or response.status_code == 403)
+            and (
+                request.method == "POST"
+                or response.status_code == 403
+                or request.url.path.startswith("/api/cases/")
+            )
         ):
             state = request.app.state
             actor = request.state.user["name"]
             route = getattr(request.scope.get("route"), "path", "/api")
+            if (
+                "cid" in request.path_params
+                and str(request.path_params["cid"]).isdecimal()
+            ):
+                route = route.replace("{cid}", str(request.path_params["cid"])[:20])
             status = response.status_code
 
             def record_failure():
@@ -91,7 +100,7 @@ def create_app(root=None):
                     audit(db, actor, "请求失败", route, status)
 
             if request.url.path == "/api/jobs" and status == 409:
-                # The ongoing analysis owns the write lock. Log after it commits.
+                # A duplicate can coincide with publication. Do not wait for its write lock.
                 state.worker.submit(record_failure)
             else:
                 await run_in_threadpool(record_failure)

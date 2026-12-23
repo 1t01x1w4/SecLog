@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from .access import audit
 from .analysis import analyze
 from .db import now, transaction
+from .staging import InputsChanged, staged_analysis
 
 
 def ensure_idle(db, source):
@@ -42,13 +43,7 @@ def run_job(engine, num):
     actor = job["actor"]
     target = f"#{num} {job['source']}"
     try:
-        with transaction(engine, True, wait_for_writer=True) as db:
-            if not db.run(
-                "SELECT 1 FROM users WHERE name=? AND enabled=1 AND role!='viewer'",
-                (actor,),
-            ).first():
-                raise PermissionError
-            result = analyze(db, job["source"], full=job["full"])
+        with staged_analysis(engine, job, analyze) as (db, result):
             db.run(
                 "UPDATE jobs SET state='done',finished=?,result=? WHERE id=?",
                 (now(), json.dumps(result), num),
@@ -58,11 +53,11 @@ def run_job(engine, num):
         logging.getLogger(__name__).error(
             "Analysis job %s failed (%s)", num, type(exc).__name__
         )
-        message = (
-            "提交者权限已变更"
-            if isinstance(exc, PermissionError)
-            else "分析失败，数据已回滚，请检查来源后重试"
-        )
+        message = "分析失败，数据已回滚，请检查来源后重试"
+        if isinstance(exc, PermissionError):
+            message = "提交者权限已变更"
+        elif isinstance(exc, InputsChanged):
+            message = "分析期间来源或规则发生变化，结果未发布，请重试"
         with transaction(engine, True, wait_for_writer=True) as db:
             db.run(
                 "UPDATE jobs SET state='failed',finished=?,error=? WHERE id=?",

@@ -1,13 +1,16 @@
 """Aggregate views and administrator operations."""
 
 import json
+import sqlite3
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .access import Change, NewUser, add_user, require_admin
+from .case_access import scope
 from .detection import RULES
 from .evidence import DB, Page, Size
+from .ledger import IntegrityError
 from .policy import describe_rule, policies
 
 router = APIRouter()
@@ -75,9 +78,22 @@ def change_user(name: str, body: Change, db: DB):
         "UPDATE users SET role=?,enabled=? WHERE name=?",
         (body.role, body.enabled, name),
     )
+    if body.role == "viewer":
+        db.run("UPDATE case_members SET permission='read' WHERE username=?", (name,))
     db.run("DELETE FROM sessions WHERE username=?", (name,))
     db.target = f"{name} · {body.role} · {'启用' if body.enabled else '停用'}"
     return {"name": name}
+
+
+@router.get("/audit/integrity", dependencies=admin)
+def integrity(request: Request):
+    with request.app.state.engine.connect() as conn:
+        try:
+            return conn.info["ledger"].check(conn)
+        except IntegrityError as exc:
+            return {"valid": False, "error": str(exc)}
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            return {"valid": False, "error": "无法读取或校验审计归档"}
 
 
 @router.get("/audit", dependencies=admin)
@@ -97,12 +113,17 @@ def history(db: DB, page: Page = 1, size: Size = 20, actor: str = ""):
 @router.get("/overview")
 def overview(db: DB, source: str = ""):
     where, args = (" WHERE source=?", (source,)) if source else ("", ())
-    alerts = " FROM alerts WHERE current=1" + (" AND source=?" if source else "")
+    visible, users = scope(db, "alerts")
+    case_scope, members = scope(db, "cases")
+    alerts = f" FROM alerts WHERE current=1 AND {visible}" + (
+        " AND source=?" if source else ""
+    )
+    alert_args = (*users, *args)
     breakdown = db.rows(
         "SELECT rule,count(*) n,sum(status='待研判') pending"
         + alerts
         + " GROUP BY rule",
-        *args,
+        *alert_args,
     )
     totals = {r["rule"]: r["n"] for r in breakdown}
     links = {"matched": 0, "candidate": 0, "unmatched": 0, "conflict": 0}
@@ -117,7 +138,11 @@ def overview(db: DB, source: str = ""):
             *args,
         ),
         "cases": db.rows(
-            "SELECT status,count(*) n FROM cases" + where + " GROUP BY status", *args
+            f"SELECT status,count(*) n FROM cases WHERE {case_scope}"
+            + (" AND source=?" if source else "")
+            + " GROUP BY status",
+            *members,
+            *args,
         ),
         "rules": [
             {"rule": k, "name": v[0], "n": totals.get(k, 0)} for k, v in RULES.items()
@@ -127,13 +152,13 @@ def overview(db: DB, source: str = ""):
             "SELECT substr(triggered_at,1,10) day,count(*) n"
             + alerts
             + " GROUP BY day ORDER BY day DESC LIMIT 14",
-            *args,
+            *alert_args,
         )[::-1],
         "links": links,
         "latest": db.rows(
             "SELECT id,rule,severity,source,triggered_at,status"
             + alerts
             + " ORDER BY triggered_at DESC,id DESC LIMIT 6",
-            *args,
+            *alert_args,
         ),
     }

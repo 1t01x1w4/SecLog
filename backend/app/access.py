@@ -56,14 +56,7 @@ def verifier(password, salt=None):
 
 
 def audit(db, actor, action, target="", status=200):
-    db.insert(
-        "INSERT INTO audit_log(recorded,actor,action,target,status) VALUES(?,?,?,?,?)",
-        now(),
-        actor,
-        action,
-        target,
-        status,
-    )
+    db.ledger.append(db, (now(), actor, action, target, status))
 
 
 def token_hash(token):

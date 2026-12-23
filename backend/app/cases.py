@@ -4,8 +4,9 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+from .case_access import alert, get_case, scope
 from .db import now
-from .evidence import DB, Page, Size, alert, rebuild_timeline, timeline
+from .evidence import DB, Page, Size, rebuild_timeline, timeline
 
 router = APIRouter()
 Short = Annotated[str, Field(min_length=1, max_length=100)]
@@ -104,11 +105,17 @@ def review(aid: int, body: Review, db: DB):
 
 @router.get("/cases")
 def cases(db: DB):
-    return db.rows("SELECT * FROM cases ORDER BY id DESC")
-
-
-def get_case(db, cid):
-    return db.one("SELECT * FROM cases WHERE id=?", cid)
+    where, args = scope(db, "cases")
+    if not args:
+        return db.rows("SELECT *,1 AS can_edit FROM cases ORDER BY id DESC")
+    return db.rows(
+        f"""SELECT *, (SELECT permission='edit' FROM case_members
+        WHERE username=? AND case_id=cases.id) AND ? AS can_edit
+        FROM cases WHERE {where} ORDER BY id DESC""",
+        db.actor,
+        db.role == "analyst",
+        *args,
+    )
 
 
 @router.get("/cases/{cid}")
@@ -139,7 +146,7 @@ def case_info(db, cid):
 
 
 def link(db, cid, body):
-    case = get_case(db, cid)
+    case = get_case(db, cid, edit=True)
     require(case["status"] in ("调查中", "待补证", "待处置"), "请先返回调查阶段")
     for aid in body.alert_ids:
         item = alert(db, aid)
@@ -172,6 +179,8 @@ def create(body: Create, db: DB):
         source,
         now(),
     )
+    if db.actor and db.role != "admin":
+        db.run("INSERT INTO case_members VALUES(?,?,'edit')", (cid, db.actor))
     db.target = f"/api/cases/{cid}"
     return link(db, cid, body)
 
@@ -183,7 +192,7 @@ def attach(cid: int, body: Link, db: DB):
 
 @router.post("/cases/{cid}/entries")
 def append(cid: int, body: Entry, db: DB, page: Page = 1, size: Size = 50):
-    case = get_case(db, cid)
+    case = get_case(db, cid, edit=True)
     require(case["status"] != "已关闭", "关闭后须先重开")
     if body.event_id is not None:
         db.one(
@@ -226,7 +235,7 @@ def append(cid: int, body: Entry, db: DB, page: Page = 1, size: Size = 50):
 
 @router.post("/cases/{cid}/transitions")
 def transition(cid: int, body: Transition, db: DB, page: Page = 1, size: Size = 50):
-    old = get_case(db, cid)["status"]
+    old = get_case(db, cid, edit=True)["status"]
     require(body.status in FLOW[old], "状态转换无效")
     if body.status == "已关闭":
         history = db.rows("SELECT * FROM case_entries WHERE case_id=? ORDER BY id", cid)

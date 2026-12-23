@@ -172,7 +172,7 @@ def test_legacy_schema_upgrade(tmp_path):
     with engine.connect() as conn:
         assert (
             conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar()
-            == "007"
+            == "008"
         )
         assert conn.exec_driver_sql("SELECT source,kind FROM imports").one() == (
             "legacy",

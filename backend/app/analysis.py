@@ -11,6 +11,7 @@ from .peers import WINDOW as PEER_WINDOW
 from .peers import build_peers, usable_address
 from .policy import policies, revision
 from .snapshots import blocks, save_alerts
+from .staging import finish
 
 REVISION = VERSION + "/links-1"
 PAGE_SIZE = 4096
@@ -160,7 +161,10 @@ def project(db, source, summary, after, has_gateway, kinds):
                     trigger = e["detector"] in ("R02", "R03") or e["outcome"] == "FAIL"
                     dirty.add((e["detector"], e["rule_group"], trigger))
         if updates:
-            db.run("UPDATE events SET correlation=?,peers=? WHERE id=?", updates)
+            if db.staged:
+                db.insert_many("projections", "correlation,peers,id", updates)
+            else:
+                db.run("UPDATE events SET correlation=?,peers=? WHERE id=?", updates)
         if dirty:
             db.insert_many(
                 "dirty_groups",
@@ -199,9 +203,7 @@ def analyze(db, source, *, full=False):
     if incremental:
         summary = json.loads(prior["summary"])
         if high == (prior["event_id"], prior["gateway_id"]):
-            db.run(
-                "UPDATE imports SET analyzed=1 WHERE source=? AND analyzed=0", (source,)
-            )
+            finish(db, source)
             summary["rule_versions"] = versions
             return dict(summary, mode="unchanged", scanned=0, added=0, superseded=0)
         mark_affected(db, source, prior["event_id"], prior["gateway_id"])
@@ -241,12 +243,7 @@ def analyze(db, source, *, full=False):
     if incremental:
         db.run("DROP TABLE dirty_groups")
         db.run("DROP TABLE affected")
-    db.run(
-        """INSERT INTO analysis_state VALUES(?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET
-        revision=excluded.revision,event_id=excluded.event_id,gateway_id=excluded.gateway_id,summary=excluded.summary""",
-        (source, active, *high, json.dumps(summary)),
-    )
-    db.run("UPDATE imports SET analyzed=1 WHERE source=? AND analyzed=0", (source,))
+    finish(db, source, (source, active, *high, json.dumps(summary)))
     return dict(
         summary,
         mode="incremental" if incremental else "full",

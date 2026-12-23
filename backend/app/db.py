@@ -11,6 +11,8 @@ from fastapi import HTTPException
 from sqlalchemy import URL, create_engine, event
 from sqlalchemy.exc import OperationalError
 
+from .ledger import Ledger
+
 
 def now():
     return datetime.now(UTC).isoformat(timespec="seconds")
@@ -23,8 +25,11 @@ def database(root):
         connect_args={"timeout": 60},
     )
 
+    ledger = Ledger(root)
+
     @event.listens_for(engine, "connect")
-    def configure(conn, _):
+    def configure(conn, record):
+        record.info["ledger"] = ledger
         conn.execute("PRAGMA foreign_keys=ON")
         # Keep more index pages hot during large imports without relaxing durability.
         conn.execute("PRAGMA cache_size=-8192")
@@ -40,13 +45,26 @@ def database(root):
         # Keep index replacement, backfill and Alembic's revision update atomic.
         conn.exec_driver_sql("BEGIN IMMEDIATE")
         config.attributes["connection"] = conn
+        upgrade = "tag" not in {
+            row[1] for row in conn.exec_driver_sql("PRAGMA table_info(audit_log)")
+        }
         command.upgrade(config, "head")
+        ledger.initialize(conn, upgrade)
     return engine
 
 
 @contextmanager
 def transaction(engine, write=False, *, wait_for_writer=False):
-    with engine.begin() as conn:
+    with (
+        engine.connect() as conn,
+        unit(conn, write, wait_for_writer=wait_for_writer) as db,
+    ):
+        yield db
+
+
+@contextmanager
+def unit(conn, write=False, *, wait_for_writer=False):
+    with conn.begin():
         while True:
             try:
                 conn.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -57,13 +75,20 @@ def transaction(engine, write=False, *, wait_for_writer=False):
                 # Only retry before any business statements have been executed.
                 if not wait_for_writer:
                     raise HTTPException(503, "数据写入繁忙，请稍后重试") from exc
-        yield Store(conn)
+        db = Store(conn)
+        yield db
+    if db.audit_pending:
+        db.ledger.sync(conn)
 
 
 class Store:
     def __init__(self, conn):
         self.run = conn.exec_driver_sql
         self.actor = None
+        self.role = None
+        self.ledger = conn.info.get("ledger")
+        self.audit_pending = False
+        self.staged = False
 
     def rows(self, sql, *args):
         return [dict(r) for r in self.run(sql, args).mappings()]

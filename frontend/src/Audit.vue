@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { ElPagination } from "element-plus";
-import { api, stamp, failure, type Page } from "./api";
+import { api, stamp, failure, busy, perform, type Page } from "./api";
 type RecordRow = {
   id: number;
   actor: string;
@@ -14,6 +14,7 @@ const data = ref<Page<RecordRow>>({ items: [], total: 0 }),
   page = ref(1),
   actor = ref("");
 const labels: Record<string, string> = {
+  change_member: "更新案件权限",
   submit: "提交分析",
   recalculate: "同步分析",
   create: "创建案件",
@@ -25,6 +26,19 @@ const labels: Record<string, string> = {
   change_user: "更新账号",
   update_rule: "更新规则",
 };
+type Integrity = {
+  valid: boolean;
+  count?: number;
+  head?: string;
+  error?: string;
+};
+const check = ref<Integrity>();
+function verify() {
+  check.value = undefined;
+  perform(async () => {
+    check.value = await api<Integrity>("audit/integrity");
+  });
+}
 let request = 0;
 async function load(n: number) {
   const ticket = ++request;
@@ -39,6 +53,20 @@ async function load(n: number) {
 onMounted(() => load(1).catch(failure));
 </script>
 <template>
+  <section>
+    <div class="row">
+      <h2>审计完整性</h2>
+      <button class="push" :disabled="busy" @click="verify">校验审计链</button>
+    </div>
+    <p v-if="!check">
+      校验全部账号的 HMAC-SHA256 链和独立归档，不受下方筛选条件影响。
+    </p>
+    <p role="status" v-else-if="check.valid">
+      校验通过 · {{ check.count }} 条记录与归档一致 · 链尾
+      <code>{{ check.head }}</code>
+    </p>
+    <p v-else role="alert" class="pending">校验失败 · {{ check.error }}</p>
+  </section>
   <section>
     <form class="row" @submit.prevent="load(1).catch(failure)">
       <input

@@ -7,6 +7,7 @@ from itertools import chain, islice
 
 from .detection import RULES, spans
 from .ingest import digest
+from .staging import ALERT_FIELDS
 
 BLOCK = 500
 
@@ -41,7 +42,13 @@ def plan(db, source, incremental, settings):
 
 def references(db, source, span):
     rule, group, stamp, _, lower, end = span
-    query = """SELECT id,correlation,peers,occurred_at_utc FROM events INDEXED BY detection_order
+    projection = "e.correlation,e.peers"
+    join = ""
+    if db.staged:
+        projection = """CASE WHEN p.id IS NULL THEN e.correlation ELSE p.correlation END,
+                        CASE WHEN p.id IS NULL THEN e.peers ELSE p.peers END"""
+        join = "LEFT JOIN projections p ON p.id=e.id"
+    query = f"""SELECT e.id,{projection},occurred_at_utc FROM events e INDEXED BY detection_order {join}
         WHERE source=? AND detector=? AND rule_group=? AND occurred_at_utc>? AND occurred_at_utc<=?
         AND (detector IN ('R02','R03') OR outcome=?)
         ORDER BY occurred_at_utc,source_event_id"""
@@ -83,12 +90,13 @@ def snapshot(db, source, span):
     return start, h.hexdigest(), None
 
 
-def lookup(db, keys):
+def lookup(db, keys, *, staged=False):
+    table, identifier = ("new_alerts", "rowid") if staged else ("alerts", "id")
     marks = ",".join("?" for _ in keys)
     return {
         (fp, signature): aid
         for fp, signature, aid in db.run(
-            f"SELECT fingerprint,snapshot,id FROM alerts WHERE fingerprint IN ({marks})",
+            f"SELECT fingerprint,snapshot,{identifier} FROM {table} WHERE fingerprint IN ({marks})",
             tuple(fp for fp, _ in keys),
         )
         if (fp, signature) in keys
@@ -100,7 +108,10 @@ def flush(db, source, pending, settings):
     if known:
         ids = [(aid,) for aid in known.values()]
         db.run("DELETE FROM retired WHERE id=?", ids)
-        db.run("UPDATE alerts SET current=1 WHERE id=? AND current=0", ids)
+        if db.staged:
+            db.insert_many("revived", "id", ids)
+        else:
+            db.run("UPDATE alerts SET current=1 WHERE id=? AND current=0", ids)
     fresh = {key: value for key, value in pending.items() if key not in known}
     if not fresh:
         return 0
@@ -122,11 +133,11 @@ def flush(db, source, pending, settings):
             )
 
     db.insert_many(
-        "alerts",
-        "source,rule,version,group_key,start_at,end_at,trigger_id,triggered_at,severity,fingerprint,snapshot",
+        "new_alerts" if db.staged else "alerts",
+        ALERT_FIELDS,
         alerts(),
     )
-    ids = lookup(db, fresh)
+    ids = lookup(db, fresh, staged=db.staged)
 
     def evidence():
         for key, (span, _, refs) in fresh.items():
@@ -135,7 +146,9 @@ def flush(db, source, pending, settings):
                 yield ids[key], *row[:4]
 
     db.insert_many(
-        "alert_events", "alert_id,event_id,role,correlation,peers", evidence()
+        "new_refs" if db.staged else "alert_events",
+        "alert_id,event_id,role,correlation,peers",
+        evidence(),
     )
     return len(fresh)
 
@@ -173,6 +186,8 @@ def save_alerts(db, source, incremental, counts, settings):
             buffered = 0
     if pending:
         added += flush(db, source, pending, settings)
+    if db.staged:
+        return added, db.run("SELECT count(*) FROM retired").scalar()
     superseded = db.run(
         "UPDATE alerts SET current=0 WHERE id IN (SELECT id FROM retired)"
     ).rowcount

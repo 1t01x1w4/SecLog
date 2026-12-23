@@ -74,7 +74,7 @@ function change(row: Account, enabled: boolean) {
         <button class="primary" :disabled="busy">创建账号</button>
       </form>
       <p>
-        只读用户可查看数据与下载报告。分析员还可导入、分析和处理案件。管理员可管理规则、用户和查看审计。
+        原始日志在本机共享。案件与报告需在「案件工作台」单独授权。分析员可以创建案件，管理员可查看所有案件并管理授权。
       </p>
     </section>
     <section>

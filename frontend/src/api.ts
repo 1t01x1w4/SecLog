@@ -124,6 +124,7 @@ export type Alert = Timeline & {
   }[];
 };
 export type Case = Timeline & {
+  can_edit: boolean;
   id: number;
   title: string;
   owner: string;

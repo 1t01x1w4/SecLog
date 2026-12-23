@@ -11,12 +11,11 @@ from .peers import attach_peers
 
 def session(request: Request):
     with transaction(request.app.state.engine, request.method == "POST") as db:
-        if request.method == "POST":
-            user = identity(db, request)
-            if not user or user["role"] != request.state.user["role"]:
-                raise HTTPException(403, "登录状态已变化")
-            db.actor = user["name"]
-            db.target = request.url.path
+        user = identity(db, request)
+        if not user or user["role"] != request.state.user["role"]:
+            raise HTTPException(403, "登录状态已变化")
+        db.actor, db.role = user["name"], user["role"]
+        db.target = request.url.path
         yield db
         if request.method == "POST":
             audit(
@@ -29,10 +28,6 @@ def session(request: Request):
 
 
 DB = Annotated[Store, Depends(session, scope="function")]
-
-
-def alert(db, aid):
-    return db.one("SELECT * FROM alerts WHERE id=?", aid)
 
 
 Page = Annotated[int, Query(ge=1, le=10000000)]

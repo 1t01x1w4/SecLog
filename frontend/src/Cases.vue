@@ -8,11 +8,12 @@ import {
   view,
   refresh,
   author,
-  readonlyUser,
+  isAdmin,
   stamp,
   failure,
   type Case,
 } from "./api";
+import CaseMembers from "./CaseMembers.vue";
 import CasePicker from "./CasePicker.vue";
 import Evidence from "./Evidence.vue";
 const item = ref<Case>(),
@@ -105,6 +106,8 @@ function save(move: boolean) {
     <h2>
       {{ item.title }} <small>{{ item.source }} · {{ item.status }}</small>
     </h2>
+    <CaseMembers v-if="isAdmin" :key="item.id" :cid="item.id" />
+    <p v-else-if="!item.can_edit" class="chip off">此案件仅可查阅和导出</p>
     <div class="row">
       <span v-for="a in item.alerts" :class="{ warn: !a.current }"
         >{{ a.rule }} #{{ a.id }}
@@ -125,7 +128,7 @@ function save(move: boolean) {
       />
       <div>
         <form
-          v-if="!readonlyUser && item.status !== '已关闭'"
+          v-if="item.can_edit && item.status !== '已关闭'"
           @submit.prevent="save(false)"
         >
           <h3>追加调查记录</h3>
@@ -200,7 +203,7 @@ function save(move: boolean) {
           >
           <button class="primary wide" :disabled="busy">保存记录</button>
         </form>
-        <form v-if="!readonlyUser" class="sub" @submit.prevent="save(true)">
+        <form v-if="item.can_edit" class="sub" @submit.prevent="save(true)">
           <h3>{{ item.status === "已关闭" ? "重新打开" : "变更状态" }}</h3>
           <select required aria-label="下一状态" v-model="next">
             <option value="">选择下一状态</option>

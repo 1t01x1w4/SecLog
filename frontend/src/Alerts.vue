@@ -37,7 +37,9 @@ const title = ref(""),
   reviewReason = ref(""),
   attach = ref(0);
 const eligible = computed(() =>
-  cases.value.filter((c) => !["已关闭", "待复核"].includes(c.status)),
+  cases.value.filter(
+    (c) => c.can_edit && !["已关闭", "待复核"].includes(c.status),
+  ),
 );
 watch(checked, (ids) => {
   if (!ids.length) linkReason.value = "";

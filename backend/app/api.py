@@ -16,10 +16,12 @@ from pydantic import BaseModel, Field
 
 from .access import authorize
 from .batches import analyze, import_file, verify_file
+from .case_access import alert, scope
+from .case_access import router as member_router
 from .cases import router as case_router
 from .correlation import enrich
 from .db import transaction
-from .evidence import DB, Page, Size, alert, timeline
+from .evidence import DB, Page, Size, timeline
 from .jobs import enqueue, ensure_idle, run_job
 from .operations import router as ops_router
 from .peers import attach_peers
@@ -29,6 +31,7 @@ from .reports import html_report, report
 router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
 router.include_router(ops_router)
 router.include_router(case_router)
+router.include_router(member_router)
 router.get("/cases/{cid}/report.md")(report)
 router.get("/cases/{cid}/report.html")(html_report)
 Source = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$")]
@@ -135,6 +138,10 @@ def job(num: int, db: DB):
 
 def filtered(db, table, filters, stamp, start, end, page, size):
     clauses, values = [], []
+    if table == "alerts":
+        clause, args = scope(db, "alerts")
+        clauses.append(clause)
+        values.extend(args)
     for column, value in filters.items():
         if value is not None and value != "":
             clauses.append(column + "=?")
