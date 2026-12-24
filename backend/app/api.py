@@ -22,11 +22,12 @@ from .cases import router as case_router
 from .correlation import enrich
 from .db import transaction
 from .evidence import DB, Page, Size, timeline
+from .generations import alert_table, restore_page
 from .jobs import enqueue, ensure_idle, run_job
 from .operations import router as ops_router
 from .peers import attach_peers
 from .policy import describe_rule
-from .reports import html_report, report
+from .reports import html_report, paged_report, report
 
 router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
 router.include_router(ops_router)
@@ -34,6 +35,7 @@ router.include_router(case_router)
 router.include_router(member_router)
 router.get("/cases/{cid}/report.md")(report)
 router.get("/cases/{cid}/report.html")(html_report)
+router.get("/cases/{cid}/report.zip")(paged_report)
 Source = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$")]
 
 
@@ -140,6 +142,7 @@ def filtered(db, table, filters, stamp, start, end, page, size):
     clauses, values = [], []
     if table == "alerts":
         clause, args = scope(db, "alerts")
+        table = alert_table(db) + " AS alerts"
         clauses.append(clause)
         values.extend(args)
     for column, value in filters.items():
@@ -202,6 +205,7 @@ def events(
         size,
     )
 
+    restore_page(db, result["items"])
     attach_peers(db, result["items"])
     enrich(db, result["items"])
     return result

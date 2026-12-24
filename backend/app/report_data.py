@@ -162,6 +162,8 @@ def summarize(db, cid, scratch):
         "accepted": counts["linux", "SUCCESS"],
         "win_failed": counts["windows", "FAIL"],
         "win_accepted": counts["windows", "SUCCESS"],
+        "gateway_count": counts["gateway"],
+        "peer_count": counts["peer"],
         "gateway": section_rows("gateway"),
         "peer_rows": section_rows("peer"),
         "files": scratch.execute("SELECT batch,sha FROM files ORDER BY batch"),

@@ -3,13 +3,14 @@
 import json
 import sqlite3
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .access import Change, NewUser, add_user, require_admin
 from .case_access import scope
 from .detection import RULES
 from .evidence import DB, Page, Size
+from .generations import alert_table
 from .ledger import IntegrityError
 from .policy import describe_rule, policies
 
@@ -96,6 +97,23 @@ def integrity(request: Request):
             return {"valid": False, "error": "无法读取或校验审计归档"}
 
 
+@router.get("/audit/replica", dependencies=admin)
+def archive_status(request: Request, db: DB):
+    return dict(
+        request.app.state.replica.status,
+        total=db.run("SELECT coalesce(max(id),0) FROM audit_log").scalar(),
+    )
+
+
+@router.post("/audit/replica", dependencies=admin)
+def sync_archive(request: Request, db: DB, background: BackgroundTasks):
+    replica = request.app.state.replica
+    if not replica.directory:
+        raise HTTPException(409, "未配置异机归档")
+    background.add_task(replica.wake.set)
+    return {"scheduled": True}
+
+
 @router.get("/audit", dependencies=admin)
 def history(db: DB, page: Page = 1, size: Size = 20, actor: str = ""):
     where, args = (" WHERE actor=?", (actor,)) if actor else ("", ())
@@ -115,7 +133,7 @@ def overview(db: DB, source: str = ""):
     where, args = (" WHERE source=?", (source,)) if source else ("", ())
     visible, users = scope(db, "alerts")
     case_scope, members = scope(db, "cases")
-    alerts = f" FROM alerts WHERE current=1 AND {visible}" + (
+    alerts = f" FROM {alert_table(db)} AS alerts WHERE current=1 AND {visible}" + (
         " AND source=?" if source else ""
     )
     alert_args = (*users, *args)

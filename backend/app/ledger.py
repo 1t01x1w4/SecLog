@@ -29,6 +29,11 @@ class Ledger:
         self.archive = self.folder / "archive.db"
         self.secret = self.folder / "key"
 
+    def load_key(self):
+        self.key = self.secret.read_bytes()
+        if len(self.key) != 32:
+            raise IntegrityError("审计密钥无效")
+
     def tag(self, previous, values):
         return hmac.digest(
             self.key, previous.encode("ascii") + encoded(values), "sha256"
@@ -64,9 +69,7 @@ class Ledger:
                     archive.execute(
                         "CREATE TABLE records(id INTEGER PRIMARY KEY,payload BLOB NOT NULL,tag TEXT NOT NULL)"
                     )
-        self.key = self.secret.read_bytes()
-        if len(self.key) != 32:
-            raise IntegrityError("审计密钥无效")
+        self.load_key()
         if upgrade:
             previous = GENESIS
             for row in conn.exec_driver_sql(

@@ -69,6 +69,7 @@ def test_scope_permissions_and_revocation(client):
         "cases/1/report.md",
         "cases/1/report.md?preview=true",
         "cases/1/report.html",
+        "cases/1/report.zip",
         "alerts/1",
     ):
         assert c.get("/api/" + path).status_code == 404
@@ -77,6 +78,8 @@ def test_scope_permissions_and_revocation(client):
     assert summary["cases"] == [] and len(summary["latest"]) == 2
     assert c.get("/api/cases/1/members").status_code == 403
     assert c.get("/api/audit/integrity").status_code == 403
+    assert c.get("/api/audit/replica").status_code == 403
+    assert c.post("/api/audit/replica").status_code == 403
     assert (
         c.post(
             "/api/cases/1/members", json={"username": "other", "permission": "edit"}

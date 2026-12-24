@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from itertools import chain, islice
 from pathlib import Path
+from threading import Lock
 from typing import LiteralString
 
 from alembic import command
@@ -26,10 +27,12 @@ def database(root):
     )
 
     ledger = Ledger(root)
+    admission = Lock()
 
     @event.listens_for(engine, "connect")
     def configure(conn, record):
         record.info["ledger"] = ledger
+        record.info["admission"] = admission
         conn.execute("PRAGMA foreign_keys=ON")
         # Keep more index pages hot during large imports without relaxing durability.
         conn.execute("PRAGMA cache_size=-8192")
@@ -62,23 +65,44 @@ def transaction(engine, write=False, *, wait_for_writer=False):
         yield db
 
 
+def begin_write(conn, wait):
+    # Serialize admission only. Once a request is waiting on SQLite, the worker
+    # cannot race it to begin the next batch. Reads never pass through this gate.
+    gate = conn.info.get("admission")
+    while True:
+        if gate and not gate.acquire(timeout=60):
+            if wait:
+                continue
+            raise HTTPException(503, "数据写入繁忙，请稍后重试")
+        try:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            return
+        except OperationalError as exc:
+            if getattr(exc.orig, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                raise
+            # Retry only before business statements have executed.
+            if not wait:
+                raise HTTPException(503, "数据写入繁忙，请稍后重试") from exc
+        finally:
+            if gate:
+                gate.release()
+
+
 @contextmanager
 def unit(conn, write=False, *, wait_for_writer=False):
     with conn.begin():
-        while True:
-            try:
-                conn.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
-                break
-            except OperationalError as exc:
-                if getattr(exc.orig, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
-                    raise
-                # Only retry before any business statements have been executed.
-                if not wait_for_writer:
-                    raise HTTPException(503, "数据写入繁忙，请稍后重试") from exc
+        if write:
+            begin_write(conn, wait_for_writer)
+        else:
+            conn.exec_driver_sql("BEGIN")
         db = Store(conn)
         yield db
     if db.audit_pending:
-        db.ledger.sync(conn)
+        try:
+            db.ledger.sync(conn)
+        finally:
+            # sync reads a fresh snapshot after the business transaction commits.
+            conn.rollback()
 
 
 class Store:

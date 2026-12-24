@@ -20,7 +20,7 @@ def probe(engine):
         num = db.insert(
             "INSERT INTO jobs(source,full,actor,state,created) VALUES('scale',0,'bench','queued','bench')"
         )
-    reads, writes = [], []
+    reads, writes, waits = [], [], []
 
     def execute():
         start = perf_counter()
@@ -43,6 +43,7 @@ def probe(engine):
             reads.append((perf_counter() - tick) * 1000)
             tick = perf_counter()
             with transaction(engine, True) as db:
+                waits.append((perf_counter() - tick) * 1000)
                 audit(db, "bench", "并发写入")
             writes.append((perf_counter() - tick) * 1000)
         elapsed = task.result()
@@ -57,6 +58,7 @@ def probe(engine):
         "probes": len(writes),
         "writes_under_100ms": sum(v < 100 for v in writes),
         "max_read_ms": round(max(reads, default=0), 2),
+        "max_begin_ms": round(max(waits, default=0), 2),
         "max_write_ms": round(max(writes, default=0), 2),
         "peak_mib": round(peak_memory(), 2),
     }

@@ -9,6 +9,7 @@ from fastapi.responses import Response, StreamingResponse
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 
 from .access import audit
+from .book import bundle
 from .cases import case_info
 from .db import Store, transaction
 from .evidence import case_total, session
@@ -58,7 +59,8 @@ CHUNK_BYTES = 64 * 1024
 PREVIEW_SIZE = 50
 
 
-def chunks(db, case, *, html=False):
+def chunks(db, case, *, html=False, paged=False):
+    html = html or paged
     cid = case["id"]
     total = case_total(db, cid)
     template = env.get_template("report.html.j2" if html else "report.md.j2")
@@ -66,7 +68,7 @@ def chunks(db, case, *, html=False):
     # may advance the iterator on different worker threads, always serially.
     with closing(sqlite3.connect("", check_same_thread=False)) as scratch:
         lengths, summary = summarize(db, cid, scratch)
-        tokens = template.generate(
+        context = dict(
             sections=SECTIONS,
             c=case,
             total=total,
@@ -76,14 +78,30 @@ def chunks(db, case, *, html=False):
             **summary,
             **formatters(scratch, lengths, plain if html else clean),
         )
-        buffer = bytearray()
-        for token in tokens:
-            buffer.extend(token.encode())
-            if len(buffer) >= CHUNK_BYTES:
-                yield bytes(buffer)
-                buffer.clear()
-        if buffer:
+        if paged:
+            yield from bundle(template, context, encode)
+        else:
+            yield from encode(template.generate(**context))
+
+
+def encode(tokens):
+    buffer = bytearray()
+    for token in tokens:
+        buffer.extend(token.encode())
+        if len(buffer) >= CHUNK_BYTES:
             yield bytes(buffer)
+            buffer.clear()
+    if buffer:
+        yield bytes(buffer)
+
+
+def paged_report(cid: int, db: ReportDB, request: Request):
+    case = report_case(cid, db, request)
+    return StreamingResponse(
+        chunks(db, case, paged=True),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="IR-{cid:03}.zip"'},
+    )
 
 
 def download(db, case, *, html=False):

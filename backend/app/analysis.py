@@ -7,6 +7,7 @@ from functools import lru_cache
 from .correlation import WINDOW as GATEWAY_WINDOW
 from .correlation import correlate
 from .detection import VERSION, classify
+from .generations import ensure_consistent
 from .peers import WINDOW as PEER_WINDOW
 from .peers import build_peers, usable_address
 from .policy import policies, revision
@@ -184,6 +185,7 @@ def project(db, source, summary, after, has_gateway, kinds):
 
 
 def analyze(db, source, *, full=False):
+    ensure_consistent(db)
     db.one("SELECT id FROM imports WHERE source=?", source)
     prior = (
         db.run("SELECT * FROM analysis_state WHERE source=?", (source,))

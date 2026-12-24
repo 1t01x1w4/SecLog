@@ -6,8 +6,8 @@ from datetime import datetime, timedelta
 from itertools import chain, islice
 
 from .detection import RULES, spans
+from .generations import ALERT_FIELDS
 from .ingest import digest
-from .staging import ALERT_FIELDS
 
 BLOCK = 500
 

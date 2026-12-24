@@ -5,7 +5,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {% set number = "IR-%03d"|format(c.id) %}
-<title>{{ number }} · {{ redact(c.title) }} · SecLog</title>
+<title>{% if chapter is defined and chapter %}{{ chapter.title }} · 第 {{ page }} 页 · {% endif %}{{ number }} · {{ redact(c.title) }} · SecLog</title>
 <style>
 * {box-sizing:border-box}
 body {margin:0;background:#edf2f4;color:#193445;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
@@ -30,6 +30,13 @@ tbody tr:nth-child(even) {background:#f6f9fa}
 code {font:13px/1.6 Consolas,monospace;word-break:break-all}
 .warn {color:#a4371a;font-weight:600}
 .note {background:#fbf4e8;color:#774b10;padding:10px 14px}
+nav,details {padding:12px 4.5%;background:#f4f9fa}
+nav {display:flex;gap:1em;align-items:center;flex-wrap:wrap}
+nav:first-of-type {position:sticky;top:0;box-shadow:0 2px 8px #19344516}
+details {margin-bottom:6px}
+summary {cursor:pointer}
+a {display:inline-block;color:#006c62;padding:4px 9px}
+a:hover,a:focus {background:#dcf1ec}
 .entry {margin:14px 0;padding-left:14px;border-left:2px solid #dae4e7}
 .entry p {color:#193445;margin:3px 0}
 @media(max-width:760px) {
@@ -38,6 +45,7 @@ code {font:13px/1.6 Consolas,monospace;word-break:break-all}
 }
 @page {size:A4 landscape;margin:12mm}
 @media print {
+  nav,details {display:none}
   body,main,header {background:white;color:#132d37;box-shadow:none;font-size:10pt;margin:0;max-width:none}
   header,section,footer {padding:10pt 0}.brand {color:#126351}
   .scroll {overflow:visible}table {min-width:0;table-layout:fixed;font-size:8pt}
@@ -62,6 +70,33 @@ code {font:13px/1.6 Consolas,monospace;word-break:break-all}
 <div><b>{{ c.alerts|length }}</b>告警快照</div><div><b>{{ total }}</b>主事件</div>
 <div><b>{{ file_count }}</b>引用文件批次</div><div><b>{{ requests }}</b>应用接受的下载请求</div>
 </div>
+{% macro controls() %}
+<nav>
+<a href="index.html#{{ chapter.key }}">返回目录</a>
+<strong>{{ chapter.title }} · 第 {{ page }} / {{ chapter.pages }} 页</strong>
+<span>第 {{ (page-1)*page_size+1 }}–{{ [page*page_size,chapter.count]|min }} 条</span>
+{% if page > 1 %}<a rel="prev" href="{{ chapter.key }}-{{ page-1 }}.html">上一页</a>{% endif %}
+{% if page < chapter.pages %}<a rel="next" href="{{ chapter.key }}-{{ page+1 }}.html">下一页</a>{% endif %}
+</nav>
+{% endmacro %}
+{% if chapter is defined and chapter %}
+{{ controls() }}
+{% else %}
+{% if chapter is defined %}
+<section>
+<h2>证据目录</h2>
+<p>每页最多 {{ page_size }} 条。展开页码范围可直接跳转，所有分卷共用一套代号。时间均为 UTC。</p>
+{% for item in chapters %}
+<h3 id="{{ item.key }}"><a href="{{ item.key }}-1.html">{{ item.title }}</a> · {{ item.count }} 条 · {{ item.pages }} 页</h3>
+{% for start in range(1,item.pages+1,50) %}
+{% set end = [start+49,item.pages]|min %}
+<details><summary>第 {{ start }}–{{ end }} 页 · 记录 {{ (start-1)*page_size+1 }}–{{ [end*page_size,item.count]|min }}</summary>
+{% for n in range(start,end+1) %}<a href="{{ item.key }}-{{ n }}.html">{{ n }}</a>{% endfor %}
+</details>
+{% endfor %}
+{% endfor %}
+</section>
+{% endif %}
 <section>
 <h2>事实与时间线</h2>
 {% for a in c.alerts %}
@@ -72,6 +107,10 @@ code {font:13px/1.6 Consolas,monospace;word-break:break-all}
 {% if audit %}<p>应用侧 {{ users }} 个已识别账号，应用接受 {{ requests }} 次下载请求，涉及 {{ objects }} 个不同对象。</p>{% endif %}
 {% if ssh %}<p>SSH 认证失败 {{ failed }} 次，成功 {{ accepted }} 次。失败账号仅代表尝试使用的名称。</p>{% endif %}
 {% if windows %}<p>Windows 登录失败 {{ win_failed }} 次，成功 {{ win_accepted }} 次。</p>{% endif %}
+{% if chapter is defined %}</section>{% endif %}
+{% endif %}
+{% if chapter is not defined or events %}
+{% if chapter is defined %}<section><h2>事实与时间线</h2>{% endif %}
 <div class="scroll"><table>
 <thead><tr><th>UTC</th><th>事件 / 角色</th><th>操作 / 结果</th><th>账号</th><th>观察地址</th><th>主机或对象</th><th>认证方式</th><th>批次 / 位置</th></tr></thead>
 <tbody>
@@ -87,7 +126,8 @@ code {font:13px/1.6 Consolas,monospace;word-break:break-all}
 {% endfor %}
 </tbody></table></div>
 </section>
-{% if windows %}
+{% endif %}
+{% if windows_rows %}
 <section>
 <h2>Windows 安全事件</h2>
 <div class="scroll"><table>
@@ -130,6 +170,9 @@ code {font:13px/1.6 Consolas,monospace;word-break:break-all}
 </tbody></table></div>
 </section>
 {% endif %}
+{% if chapter is defined and chapter %}
+{{ controls() }}
+{% else %}
 {% for name,kinds in sections %}
 <section>
 <h2>{{ name }}</h2>
@@ -155,6 +198,7 @@ code {font:13px/1.6 Consolas,monospace;word-break:break-all}
 <h2>证据文件 SHA-256</h2>
 {% for batch,sha in files %}<div>批次 #{{ batch }} &nbsp; <code>{{ sha }}</code></div>{% endfor %}
 </section>
+{% endif %}
 <footer>本工作台未对任何账号、文件或服务器实施处置。分享前请人工核对自由文本、人员标签与事件编号。</footer>
 </main>
 </body>

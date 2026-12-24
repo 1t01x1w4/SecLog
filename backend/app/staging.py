@@ -3,10 +3,10 @@
 from contextlib import contextmanager
 
 from .db import unit
+from .generations import ALERT_FIELDS, recover, reserve, write_chunks
 
-ALERT_FIELDS = "source,rule,version,group_key,start_at,end_at,trigger_id,triggered_at,severity,fingerprint,snapshot"
-STATE_SQL = """INSERT INTO analysis_state VALUES(?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET
-        revision=excluded.revision,event_id=excluded.event_id,gateway_id=excluded.gateway_id,summary=excluded.summary"""
+STATE_SQL = """INSERT INTO analysis_state VALUES(?,?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET
+        revision=excluded.revision,event_id=excluded.event_id,gateway_id=excluded.gateway_id,summary=excluded.summary,generation=excluded.generation"""
 
 
 class InputsChanged(Exception):
@@ -32,36 +32,23 @@ def prepare(db):
     db.run("CREATE TEMP TABLE revived(id INTEGER PRIMARY KEY)")
 
 
-def finish(db, source, state=None):
+def finish(db, source, state=None, generation=None):
     if db.staged:
         db.next_state = state
         return
     if state:
-        db.run(STATE_SQL, state)
+        db.run(STATE_SQL, (*state, generation))
     db.run("UPDATE imports SET analyzed=1 WHERE source=? AND analyzed=0", (source,))
 
 
 def publish(db, source, state):
+    generation = None
     if state:
-        db.run("""UPDATE events SET (correlation,peers)=(SELECT correlation,peers
-          FROM projections WHERE id=events.id) WHERE id IN (SELECT id FROM projections)""")
-        db.run("UPDATE alerts SET current=0 WHERE id IN (SELECT id FROM retired)")
-        db.run(
-            "UPDATE alerts SET current=1 WHERE current=0 AND id IN (SELECT id FROM revived)"
-        )
-        # Allocate real IDs under the write lock, after other sources may have committed.
-        base = db.run("SELECT coalesce(max(id),0) FROM alerts").scalar()
-        db.run(
-            f"""INSERT INTO alerts(id,{ALERT_FIELDS})
-            SELECT rowid+?,{ALERT_FIELDS} FROM new_alerts ORDER BY rowid""",
-            (base,),
-        )
-        db.run(
-            """INSERT INTO alert_events(alert_id,event_id,role,correlation,peers)
-            SELECT alert_id+?,event_id,role,correlation,peers FROM new_refs""",
-            (base,),
-        )
-    finish(db, source, state)
+        generation = db.one("SELECT generation FROM publication WHERE slot=1")[
+            "generation"
+        ]
+        db.run("UPDATE publication SET published=1 WHERE slot=1")
+    finish(db, source, state, generation)
 
 
 def require_writer(db, actor):
@@ -78,14 +65,35 @@ def staged_analysis(engine, job, analyze):
     with engine.connect() as conn:
         # TEMP tables are private to this physical connection. Discard on every exit.
         conn.detach()
+        # A previous job may have committed but failed to discard its journal.
+        recover(conn)
         with unit(conn) as snapshot:
             require_writer(snapshot, job["actor"])
             original = inputs(snapshot, source)
             prepare(snapshot)
             result = analyze(snapshot, source, full=job["full"])
-        with unit(conn, True, wait_for_writer=True) as db:
+
+        def validate(db):
             require_writer(db, job["actor"])
             if original != inputs(db, source):
                 raise InputsChanged
-            publish(db, source, snapshot.next_state)
-            yield db, result
+
+        state = snapshot.next_state
+        reserved = False
+        try:
+            if state:
+                with unit(conn, True, wait_for_writer=True) as db:
+                    validate(db)
+                    base = reserve(db, job)
+                reserved = True
+                write_chunks(conn, base)
+                result["generation"] = job["id"]
+            elif original[2] and original[2].generation is not None:
+                result["generation"] = original[2].generation
+            with unit(conn, True, wait_for_writer=True) as db:
+                validate(db)
+                publish(db, source, state)
+                yield db, result
+        finally:
+            if reserved:
+                recover(conn)

@@ -101,6 +101,8 @@ onUnmounted(() => {
             <td>{{ j.finished ? stamp(j.finished) : "—" }}</td>
             <td>
               <template v-if="j.result"
+                ><span v-if="j.result.generation"
+                  >第 {{ j.result.generation }} 代 · </span
                 >{{ modes[j.result.mode] }} · 核对 {{ j.result.scanned }} 条 ·
                 新增 {{ j.result.added }} · 转历史
                 {{ j.result.superseded }}</template

@@ -23,6 +23,7 @@ export type Job = {
   error: string | null;
   result: null | {
     mode: keyof typeof modes;
+    generation?: number;
     scanned: number;
     added: number;
     superseded: number;

@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from zipfile import ZipFile
 
 import uvicorn
 from playwright.sync_api import expect, sync_playwright
@@ -262,7 +263,7 @@ def exercise_pages(page, url, output):
     headers = {"X-SecLog": "1"}
     api = url + "api/"
     records = [",".join(HEADER)]
-    for i in range(105):
+    for i in range(505):
         records.append(
             f"T{i:03},2026-11-01 10:00:00,bench-user,DOWNLOAD,SUCCESS,V-{i % 5},192.0.2.10,,"
         )
@@ -279,7 +280,7 @@ def exercise_pages(page, url, output):
             },
         },
     )
-    assert batch.json()["added"] == 105
+    assert batch.json()["added"] == 505
     assert (
         page.request.post(
             api + "analyses", headers=headers, data={"source": "pages"}
@@ -309,16 +310,16 @@ def exercise_pages(page, url, output):
     pager = page.locator(".timeline-pages")
     pager.locator(".btn-next").click()
     expect(buttons.first).to_contain_text("#T050")
-    pager.locator("input").fill("3")
+    pager.locator("input").fill("11")
     pager.locator("input").press("Enter")
     expect(buttons).to_have_count(5)
     buttons.last.click()
     page.get_by_role("button", name="保存记录", exact=True).click()
     expect(page.get_by_label("调查内容")).to_have_value("")
-    expect(pager).to_contain_text("第 3 / 3 页")
+    expect(pager).to_contain_text("第 11 / 11 页")
     pager.locator(".btn-prev").click()
-    expect(buttons.first).to_contain_text("#T050")
-    expect(page.locator("small").filter(has_text="· #T104")).to_be_visible()
+    expect(buttons.first).to_contain_text("#T450")
+    expect(page.locator("small").filter(has_text="· #T504")).to_be_visible()
     page.get_by_role("button", name="预览报告").click()
     expect(page.locator("pre")).to_contain_text("仅预览前 50 条")
     for label, ext in (("Markdown", "md"), ("HTML", "html")):
@@ -328,8 +329,31 @@ def exercise_pages(page, url, output):
         downloaded.value.save_as(path)
         text = path.read_text(encoding="utf8")
         assert (
-            text.count("DOWNLOAD") == 105 and "末页核对" in text and "事件 T104" in text
+            text.count("DOWNLOAD") == 505 and "末页核对" in text and "事件 T504" in text
         )
+
+    with page.expect_download() as downloaded:
+        page.get_by_role("button", name="导出分页报告 ZIP").click()
+    folder = output / "offline"
+    with ZipFile(downloaded.value.path()) as z:
+        assert z.namelist() == ["index.html", "events-1.html", "events-2.html"]
+        z.extractall(folder)
+    page.context.set_offline(True)
+    offline = page.context.new_page()
+    try:
+        offline.goto((folder / "index.html").resolve().as_uri())
+        offline.locator("summary").first.click()
+        offline.screenshot(path=output / "paged-index.png")
+        offline.get_by_role("link", name="事实与时间线").click()
+        expect(offline.locator("tbody tr")).to_have_count(500)
+        offline.get_by_role("link", name="下一页").first.click()
+        expect(offline.locator("tbody tr")).to_have_count(5)
+        expect(offline.locator("tbody tr").last).to_contain_text("T504")
+        offline.get_by_role("link", name="返回目录").last.click()
+        expect(offline.locator("body")).to_contain_text("末页核对")
+    finally:
+        offline.close()
+        page.context.set_offline(False)
 
 
 def exercise_operations(page, output):
@@ -379,6 +403,17 @@ def exercise_operations(page, output):
     expect(page.get_by_text("已更新 演练观察员 的案件权限")).to_be_visible()
     capture("members")
     click("操作审计")
+    click("校验并同步")
+    expect(page.locator("tbody")).to_contain_text("请求异机归档")
+    last = (
+        page.locator("tbody tr")
+        .first.locator("td")
+        .first.inner_text()
+        .removeprefix("#")
+    )
+    expect(page.get_by_text(f"上次确认 {last} / {last} 条")).to_be_visible(
+        timeout=20000
+    )
     click("校验审计链")
     expect(page.get_by_text("校验通过", exact=False)).to_be_visible()
     expect(page.locator("tbody")).to_contain_text("更新规则")
@@ -415,7 +450,10 @@ def run():
         sync_playwright() as p,
     ):
         sock.bind(("127.0.0.1", 0))
-        app = create_app(Path(tmp))
+        share = Path(tmp) / "archive-share"
+        share.mkdir()
+        (share / ".seclog-archive").touch()
+        app = create_app(Path(tmp), archive_dir=share)
         server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
         thread = threading.Thread(
             target=server.run, kwargs={"sockets": [sock]}, daemon=True

@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .case_access import alert, get_case, scope
 from .db import now
 from .evidence import DB, Page, Size, rebuild_timeline, timeline
+from .generations import alert_table
 
 router = APIRouter()
 Short = Annotated[str, Field(min_length=1, max_length=100)]
@@ -126,7 +127,7 @@ def detail(cid: int, db: DB, page: Page = 1, size: Size = 50):
 def case_info(db, cid):
     case = get_case(db, cid)
     alerts = db.rows(
-        "SELECT a.* FROM alerts a JOIN case_alerts ca ON a.id=ca.alert_id WHERE case_id=? ORDER BY a.id",
+        f"SELECT a.* FROM {alert_table(db)} a JOIN case_alerts ca ON a.id=ca.alert_id WHERE case_id=? ORDER BY a.id",
         cid,
     )
     entries = db.rows(

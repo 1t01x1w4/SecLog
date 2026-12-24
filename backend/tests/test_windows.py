@@ -1,5 +1,6 @@
 import hashlib
 from io import BytesIO
+from zipfile import ZipFile
 
 import pytest
 
@@ -199,6 +200,26 @@ def test_four_sources_and_snapshot(client):
     create(c, [2, 3])
     report = c.get("/api/cases/2/report.md").text
     html = c.get("/api/cases/2/report.html").text
+    with ZipFile(BytesIO(c.get("/api/cases/2/report.zip").content)) as z:
+        assert set(z.namelist()) == {
+            "index.html",
+            "events-1.html",
+            "gateway-1.html",
+            "windows_rows-1.html",
+            "peer_rows-1.html",
+        }
+        pages = []
+        for name in z.namelist():
+            page = z.read(name).decode()
+            assert (
+                "<script" not in page
+                and "192.0.2.10" not in page
+                and "node-a.lab" not in page
+            )
+            pages.append(page)
+        paged = "".join(pages)
+        assert "0xc000006d" in z.read("windows_rows-1.html").decode()
+        assert "请求级匹配" in z.read("gateway-1.html").decode()
     assert "Windows 安全事件" in html and "Nginx 网关证据" in html
     assert "跨源候选" in html and "0xc000006d" in html
     for value in (
@@ -214,6 +235,7 @@ def test_four_sources_and_snapshot(client):
     for data in (XML, NGINX, AUDIT, SSH):
         assert hashlib.sha256(data).hexdigest() in report
         assert hashlib.sha256(data).hexdigest() in html
+        assert hashlib.sha256(data).hexdigest() in paged
     for raw in (
         "node-a.lab",
         "backup",
@@ -223,4 +245,8 @@ def test_four_sources_and_snapshot(client):
         "u-a",
         "req-501",
     ):
-        assert raw not in report.lower() and raw not in html.lower()
+        assert (
+            raw not in report.lower()
+            and raw not in html.lower()
+            and raw not in paged.lower()
+        )

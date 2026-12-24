@@ -5,10 +5,12 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from time import perf_counter
+from zipfile import ZipFile
 
 from app.batches import analyze, import_file
+from app.book import PAGE_SIZE
 from app.cases import Create, case_info, create, detail
 from app.db import database, transaction
 from app.ingest import HEADER
@@ -55,7 +57,31 @@ def measure_export(db, n, html):
     }
 
 
-def run(root, n, engine):
+def measure_bundle(db, n):
+    start = perf_counter()
+    count = 0
+    pages = (n + PAGE_SIZE - 1) // PAGE_SIZE
+    with TemporaryFile() as file:
+        for block in chunks(db, case_info(db, 1), paged=True):
+            file.write(block)
+        elapsed = perf_counter() - start
+        length = file.tell()
+        with ZipFile(file) as archive:
+            assert len(archive.namelist()) == pages + 1
+            index = archive.read("index.html")
+            assert f"events-{pages}.html".encode() in index
+            for num in range(1, pages + 1):
+                page = archive.read(f"events-{num}.html")
+                ids = re.findall(rb">(E[0-9]{7})<br>", page)
+                assert len(ids) == min(PAGE_SIZE, n - count)
+                for row in ids:
+                    assert row == f"E{count:07}".encode()
+                    count += 1
+        assert count == n
+    return {"seconds": elapsed, "bytes": length, "pages": pages, "rows": count}
+
+
+def run(root, n, engine, *, paged=False):
     path = root / "case.csv"
     sample_file(path, n)
     start = perf_counter()
@@ -91,16 +117,20 @@ def run(root, n, engine):
             f"E{i:07}" for i in range(first, min(first + 50, n))
         ]
     with transaction(engine) as db:
-        md = measure_export(db, n, False)
-        html = measure_export(db, n, True)
+        if paged:
+            exports = {"bundle": measure_bundle(db, n)}
+        else:
+            exports = {
+                "markdown": measure_export(db, n, False),
+                "html": measure_export(db, n, True),
+            }
     return {
         "size": n,
         "import_s": imported - start,
         "analysis_s": analyzed - imported,
         "create_s": created - analyzed,
         "page_ms": pages,
-        "markdown": md,
-        "html": html,
+        **exports,
         "peak_mib": peak_memory(),
     }
 
@@ -108,6 +138,11 @@ def run(root, n, engine):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--size", type=int, default=1_000_000)
+    parser.add_argument(
+        "--paged",
+        action="store_true",
+        help="Measure and verify the offline ZIP instead of single-file exports",
+    )
     args = parser.parse_args()
     if not 3 <= args.size <= LARGE_RECORDS:
         parser.error(f"size must be between 3 and {LARGE_RECORDS}")
@@ -115,6 +150,6 @@ if __name__ == "__main__":
         root = Path(tmp)
         engine = database(root)
         try:
-            print(json.dumps(run(root, args.size, engine)))
+            print(json.dumps(run(root, args.size, engine, paged=args.paged)))
         finally:
             engine.dispose()

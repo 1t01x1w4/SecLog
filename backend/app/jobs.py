@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from .access import audit
 from .analysis import analyze
 from .db import now, transaction
+from .generations import recover
 from .staging import InputsChanged, staged_analysis
 
 
@@ -59,14 +60,17 @@ def run_job(engine, num):
         elif isinstance(exc, InputsChanged):
             message = "分析期间来源或规则发生变化，结果未发布，请重试"
         with transaction(engine, True, wait_for_writer=True) as db:
-            db.run(
-                "UPDATE jobs SET state='failed',finished=?,error=? WHERE id=?",
+            updated = db.run(
+                "UPDATE jobs SET state='failed',finished=?,error=? WHERE id=? AND state='running'",
                 (now(), message, num),
             )
-            audit(db, actor, "分析失败", target, 500)
+            if updated.rowcount:
+                audit(db, actor, "分析失败", target, 500)
 
 
 def start_worker(engine):
+    with engine.connect() as conn:
+        recover(conn)
     with transaction(engine, True, wait_for_writer=True) as db:
         # A stopped process cannot have committed partial results.
         db.run("UPDATE jobs SET state='queued',started=NULL WHERE state='running'")

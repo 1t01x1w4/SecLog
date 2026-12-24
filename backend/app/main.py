@@ -16,16 +16,23 @@ from .api import router
 from .db import database, transaction
 from .ingest import MAX_SIZE
 from .jobs import start_worker
+from .replica import Replica
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def create_app(root=None):
+def create_app(root=None, *, archive_dir=None):
     @asynccontextmanager
     async def lifespan(app):
         app.state.root = root or Path(os.environ.get("SECLOG_DATA", ROOT / "var"))
         app.state.engine = database(app.state.root)
         with transaction(app.state.engine) as db:
+            directory = (
+                os.getenv("SECLOG_ARCHIVE_DIR")
+                if root is None and archive_dir is None
+                else archive_dir
+            )
+            app.state.replica = Replica(db.ledger, directory)
             app.state.setup = (
                 None
                 if db.run("SELECT 1 FROM users LIMIT 1").first()
@@ -34,10 +41,12 @@ def create_app(root=None):
         if app.state.setup:
             print("SecLog · 首次初始化码 / setup code", app.state.setup, flush=True)
         app.state.worker = start_worker(app.state.engine)
+        app.state.replica.start()
         try:
             yield
         finally:
             await run_in_threadpool(app.state.worker.shutdown)
+            await run_in_threadpool(app.state.replica.close)
             app.state.engine.dispose()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)

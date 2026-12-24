@@ -20,7 +20,7 @@ watch(
   },
   { immediate: true },
 );
-function download(ext: "html" | "md") {
+function download(ext: "html" | "md" | "zip") {
   const a = document.createElement("a");
   a.href = "/api/cases/" + selected.value + "/report." + ext;
   a.download = "IR-" + String(selected.value).padStart(3, "0") + "." + ext;
@@ -32,14 +32,17 @@ function download(ext: "html" | "md") {
     ><button class="push" :disabled="!report" @click="download('md')">
       <Download />导出 Markdown</button
     ><button class="primary" :disabled="!report" @click="download('html')">
-      <Download />导出 HTML
+      <Download />导出 HTML</button
+    ><button :disabled="!report" @click="download('zip')">
+      <Download />导出分页报告 ZIP
     </button></CasePicker
   >
   <section v-if="report">
     <h2>脱敏预览</h2>
     <p>
       下方为 Markdown 预览。HTML
-      按当前案件生成，可离线查看和打印。分享前请核对自由文本、人员名称和事件编号。
+      按当前案件生成，可离线查看和打印。大型案件推荐下载分页报告，完整解压后打开
+      index.html，每页最多 500 条。分享前请核对自由文本、人员名称和事件编号。
     </p>
     <pre>{{ report }}</pre>
   </section>

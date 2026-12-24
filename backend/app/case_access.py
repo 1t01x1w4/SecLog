@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from .access import Name, require_admin
 from .evidence import DB
+from .generations import alert_table
 
 router = APIRouter(dependencies=[Depends(require_admin)])
 
@@ -32,7 +33,9 @@ def scope(db, table):
 
 def alert(db, aid):
     where, args = scope(db, "alerts")
-    return db.one(f"SELECT * FROM alerts WHERE id=? AND {where}", aid, *args)
+    return db.one(
+        f"SELECT * FROM {alert_table(db)} AS alerts WHERE id=? AND {where}", aid, *args
+    )
 
 
 def get_case(db, cid, *, edit=False):

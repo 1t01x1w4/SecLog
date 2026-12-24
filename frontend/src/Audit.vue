@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onMounted, onUnmounted, ref } from "vue";
 import { ElPagination } from "element-plus";
 import { api, stamp, failure, busy, perform, type Page } from "./api";
 type RecordRow = {
@@ -15,6 +15,7 @@ const data = ref<Page<RecordRow>>({ items: [], total: 0 }),
   actor = ref("");
 const labels: Record<string, string> = {
   change_member: "更新案件权限",
+  sync_archive: "请求异机归档",
   submit: "提交分析",
   recalculate: "同步分析",
   create: "创建案件",
@@ -50,7 +51,43 @@ async function load(n: number) {
     page.value = n;
   }
 }
-onMounted(() => load(1).catch(failure));
+type Replica = {
+  enabled: boolean;
+  running: boolean;
+  count: number;
+  total: number;
+  checked: string | null;
+  error: string | null;
+};
+const replica = ref<Replica>();
+let timer: number | undefined;
+let active = true;
+let poll = 0;
+async function status() {
+  clearTimeout(timer);
+  const id = ++poll;
+  try {
+    const result = await api<Replica>("audit/replica");
+    if (active && id === poll) replica.value = result;
+  } finally {
+    if (active && id === poll && replica.value?.enabled)
+      timer = window.setTimeout(
+        () => status().catch(failure),
+        replica.value.running ? 1500 : 15000,
+      );
+  }
+}
+function sync() {
+  perform(async () => {
+    await api("audit/replica", {});
+    await Promise.all([load(1), status()]);
+  });
+}
+onMounted(() => Promise.all([load(1), status()]).catch(failure));
+onUnmounted(() => {
+  active = false;
+  clearTimeout(timer);
+});
 </script>
 <template>
   <section>
@@ -66,6 +103,24 @@ onMounted(() => load(1).catch(failure));
       <code>{{ check.head }}</code>
     </p>
     <p v-else role="alert" class="pending">校验失败 · {{ check.error }}</p>
+    <div class="row" v-if="replica?.enabled">
+      <h3>异机归档</h3>
+      <span
+        >上次确认 {{ replica.count }} / {{ replica.total }} 条 ·
+        {{
+          replica.checked ? stamp(replica.checked) + " UTC" : "尚未完成"
+        }}</span
+      >
+      <button class="push" :disabled="busy || replica.running" @click="sync">
+        {{ replica.running ? "正在校验…" : "校验并同步" }}
+      </button>
+    </div>
+    <p v-if="replica?.error" role="alert" class="pending">
+      {{ replica.error }}
+    </p>
+    <p v-if="replica && !replica.enabled">
+      异机归档未启用。当前仅校验本机归档。
+    </p>
   </section>
   <section>
     <form class="row" @submit.prevent="load(1).catch(failure)">
