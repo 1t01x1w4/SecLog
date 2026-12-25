@@ -4,35 +4,16 @@ import argparse
 import json
 from pathlib import Path
 
-from app.ledger import GENESIS, IntegrityError, Ledger, encoded
-from app.replica import segments
+from app.ledger import IntegrityError, Ledger
+from app.replica import verified_segments
 
 
 def verify(ledger, directory, count, head):
-    if count < 1:
-        raise IntegrityError("请提供至少一条记录的可信校验点")
     ledger.load_key()
-    previous = GENESIS
-    n = 0
-    for path, first, last in segments(directory):
-        with path.open("rb") as f:
-            for n in range(first, last + 1):
-                line = f.readline(65536)
-                row = json.loads(line)
-                if (
-                    not isinstance(row, list)
-                    or len(row) != 7
-                    or encoded(row) + b"\n" != line
-                ):
-                    raise IntegrityError(f"记录格式异常 #{n}")
-                _, _, previous = ledger.validate(row, n, previous)
-                if n == count and previous != head:
-                    raise IntegrityError("历史链尾与可信校验点不符")
-            if f.read(1):
-                raise IntegrityError("分段包含额外记录")
-    if n < count:
-        raise IntegrityError("归档短于可信校验点")
-    return {"count": n, "head": previous}
+    # The checkpoint requires at least one valid row.
+    for record in verified_segments(ledger, directory, count, head):
+        last = record
+    return {"count": last[0], "head": last[-1]}
 
 
 if __name__ == "__main__":

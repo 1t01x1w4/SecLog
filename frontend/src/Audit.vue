@@ -116,7 +116,9 @@ onUnmounted(() => {
       </button>
     </div>
     <p v-if="replica?.error" role="alert" class="pending">
-      {{ replica.error }}
+      {{
+        replica.error
+      }}。共享恢复后将自动重试。若分段损坏或缺失，请保留现场并按恢复指南离线核验。
     </p>
     <p v-if="replica && !replica.enabled">
       异机归档未启用。当前仅校验本机归档。

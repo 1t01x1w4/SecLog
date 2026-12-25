@@ -10,9 +10,11 @@ from time import perf_counter
 from zipfile import ZipFile
 
 from app.batches import analyze, import_file
-from app.book import PAGE_SIZE
+from app.book import DIRECTORY_SIZE, PAGE_SIZE
+from app.case_access import get_case
 from app.cases import Create, case_info, create, detail
 from app.db import database, transaction
+from app.evidence import rebuild_timeline
 from app.ingest import HEADER
 from app.reports import chunks
 from app.streaming import LARGE_RECORDS
@@ -57,31 +59,86 @@ def measure_export(db, n, html):
     }
 
 
-def measure_bundle(db, n):
+def seed_history(db, n):
+    """Simulate many historical one-event alert snapshots and notes on an existing case."""
+    db.run(
+        """INSERT INTO alerts(source,rule,version,group_key,start_at,end_at,trigger_id,
+        triggered_at,severity,fingerprint,snapshot,current)
+        SELECT source,'R02','1.0','bench-user',occurred_at_utc,occurred_at_utc,source_event_id,
+        occurred_at_utc,'高','bench-'||id,'history-'||id,0 FROM events WHERE id<=? ORDER BY id""",
+        (n,),
+    )
+    db.run("INSERT INTO case_alerts SELECT 1,id FROM alerts WHERE id>1")
+    db.run(
+        "INSERT INTO alert_events(alert_id,event_id,role) SELECT id,id-1,'触发' FROM alerts WHERE id>1"
+    )
+    db.run(
+        """INSERT INTO case_entries(case_id,kind,author,recorded_at,content,event_id)
+        SELECT 1,'笔记','Test',occurred_at_utc,'Note-'||id,id FROM events WHERE id<=? ORDER BY id""",
+        (n,),
+    )
+    rebuild_timeline(db, 1)
+
+
+def verify_chapter(archive, key, count, pattern, start):
+    pages = (count + PAGE_SIZE - 1) // PAGE_SIZE
+    groups = (pages + DIRECTORY_SIZE - 1) // DIRECTORY_SIZE
+    index = archive.read("index.html")
+    actual = 0
+    for group in range(1, groups + 1):
+        contents = index
+        if groups > 1:
+            name = f"{key}-index-{group}.html"
+            assert name.encode() in index
+            contents = archive.read(name)
+        for num in range(
+            (group - 1) * DIRECTORY_SIZE + 1, min(group * DIRECTORY_SIZE, pages) + 1
+        ):
+            name = f"{key}-{num}.html"
+            assert name.encode() in contents
+            ids = re.findall(pattern, archive.read(name))
+            assert len(ids) == min(PAGE_SIZE, count - actual)
+            for row in ids:
+                assert int(row) == start + actual
+                actual += 1
+    assert actual == count
+    return pages, groups if groups > 1 else 0
+
+
+def measure_bundle(db, n, history):
     start = perf_counter()
-    count = 0
-    pages = (n + PAGE_SIZE - 1) // PAGE_SIZE
     with TemporaryFile() as file:
-        for block in chunks(db, case_info(db, 1), paged=True):
+        for block in chunks(db, get_case(db, 1), paged=True):
             file.write(block)
         elapsed = perf_counter() - start
         length = file.tell()
         with ZipFile(file) as archive:
-            assert len(archive.namelist()) == pages + 1
-            index = archive.read("index.html")
-            assert f"events-{pages}.html".encode() in index
-            for num in range(1, pages + 1):
-                page = archive.read(f"events-{num}.html")
-                ids = re.findall(rb">(E[0-9]{7})<br>", page)
-                assert len(ids) == min(PAGE_SIZE, n - count)
-                for row in ids:
-                    assert row == f"E{count:07}".encode()
-                    count += 1
-        assert count == n
-    return {"seconds": elapsed, "bytes": length, "pages": pages, "rows": count}
+            pages, directories = verify_chapter(
+                archive, "events", n, rb">E([0-9]{7})<br>", 0
+            )
+            files = pages + 1
+            if history:
+                for key, pattern in (
+                    ("alerts", rb"<strong>#([0-9]+) "),
+                    ("entries", rb"<small>#([0-9]+) "),
+                ):
+                    parts, groups = verify_chapter(
+                        archive, key, history + 1, pattern, 1
+                    )
+                    files += parts
+                    directories += groups
+            assert len(archive.namelist()) == files + directories
+    return {
+        "seconds": elapsed,
+        "bytes": length,
+        "pages": pages,
+        "rows": n,
+        "directories": directories,
+        "files": files + directories,
+    }
 
 
-def run(root, n, engine, *, paged=False):
+def run(root, n, engine, *, paged=False, history=0):
     path = root / "case.csv"
     sample_file(path, n)
     start = perf_counter()
@@ -116,9 +173,12 @@ def run(root, n, engine, *, paged=False):
         assert [e["source_event_id"] for e in case["events"]] == [
             f"E{i:07}" for i in range(first, min(first + 50, n))
         ]
+    if history:
+        with transaction(engine, True) as db:
+            seed_history(db, history)
     with transaction(engine) as db:
         if paged:
-            exports = {"bundle": measure_bundle(db, n)}
+            exports = {"bundle": measure_bundle(db, n, history)}
         else:
             exports = {
                 "markdown": measure_export(db, n, False),
@@ -126,6 +186,7 @@ def run(root, n, engine, *, paged=False):
             }
     return {
         "size": n,
+        "extra_history": history,
         "import_s": imported - start,
         "analysis_s": analyzed - imported,
         "create_s": created - analyzed,
@@ -143,13 +204,27 @@ if __name__ == "__main__":
         action="store_true",
         help="Measure and verify the offline ZIP instead of single-file exports",
     )
+    parser.add_argument(
+        "--history",
+        type=int,
+        default=0,
+        help="Add synthetic historical snapshots and notes to a paged export",
+    )
     args = parser.parse_args()
+    if args.history and (not args.paged or not PAGE_SIZE <= args.history <= args.size):
+        parser.error(
+            f"--history requires --paged and {PAGE_SIZE} to size additional records"
+        )
     if not 3 <= args.size <= LARGE_RECORDS:
         parser.error(f"size must be between 3 and {LARGE_RECORDS}")
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         engine = database(root)
         try:
-            print(json.dumps(run(root, args.size, engine, paged=args.paged)))
+            print(
+                json.dumps(
+                    run(root, args.size, engine, paged=args.paged, history=args.history)
+                )
+            )
         finally:
             engine.dispose()

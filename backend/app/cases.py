@@ -124,24 +124,44 @@ def detail(cid: int, db: DB, page: Page = 1, size: Size = 50):
     return dict(**case_info(db, cid), **timeline(db, cid=cid, page=page, size=size))
 
 
-def case_info(db, cid):
-    case = get_case(db, cid)
-    alerts = db.rows(
-        f"SELECT a.* FROM {alert_table(db)} a JOIN case_alerts ca ON a.id=ca.alert_id WHERE case_id=? ORDER BY a.id",
-        cid,
+def case_alerts(db, cid):
+    rows = db.run(
+        f"""SELECT a.* FROM case_alerts ca CROSS JOIN {alert_table(db)} a
+         ON a.id=ca.alert_id WHERE ca.case_id=? ORDER BY ca.alert_id""",
+        (cid,),
     )
-    entries = db.rows(
+    for row in rows.mappings():
+        yield dict(row)
+
+
+def case_entries(db, cid):
+    rows = db.run(
         """SELECT ce.*,e.source_event_id FROM case_entries ce
         LEFT JOIN events e ON ce.event_id=e.id WHERE ce.case_id=? ORDER BY ce.id""",
-        cid,
+        (cid,),
     )
-    for entry in entries:
+    for row in rows.mappings():
+        entry = dict(row)
         if entry["task"]:
             entry["task"] = json.loads(entry["task"])
+        yield entry
+
+
+def history_counts(db, cid):
+    return db.one(
+        """SELECT (SELECT count(*) FROM case_alerts WHERE case_id=?) AS alert_count,
+        (SELECT count(*) FROM case_entries WHERE case_id=?) AS entry_count""",
+        cid,
+        cid,
+    )
+
+
+def case_info(db, cid):
+    case = get_case(db, cid)
     return dict(
         **case,
-        alerts=alerts,
-        entries=entries,
+        alerts=list(case_alerts(db, cid)),
+        entries=list(case_entries(db, cid)),
         next=FLOW[case["status"]],
     )
 

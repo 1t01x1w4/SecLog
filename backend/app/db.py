@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from itertools import chain, islice
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from typing import LiteralString
 
 from alembic import command
@@ -13,6 +13,8 @@ from sqlalchemy import URL, create_engine, event
 from sqlalchemy.exc import OperationalError
 
 from .ledger import Ledger
+
+PUBLICATION_WAL_PAGES = 8192
 
 
 def now():
@@ -28,15 +30,31 @@ def database(root):
 
     ledger = Ledger(root)
     admission = Lock()
+    checkpointing = Event()
 
     @event.listens_for(engine, "connect")
     def configure(conn, record):
         record.info["ledger"] = ledger
         record.info["admission"] = admission
+        record.info["checkpointing"] = checkpointing
         conn.execute("PRAGMA foreign_keys=ON")
         # Keep more index pages hot during large imports without relaxing durability.
         conn.execute("PRAGMA cache_size=-8192")
         conn.execute("PRAGMA temp_store=FILE")
+
+    @event.listens_for(engine, "checkout")
+    def pace(conn, record, proxy):
+        # Keep ordinary short requests from doing the worker's checkpoint.
+        # A pooled connection returns to its original policy on the next checkout.
+        if checkpointing.is_set():
+            if "checkpoint_pages" not in record.info:
+                record.info["checkpoint_pages"] = conn.execute(
+                    "PRAGMA wal_autocheckpoint"
+                ).fetchone()[0]
+                conn.execute(f"PRAGMA wal_autocheckpoint={PUBLICATION_WAL_PAGES}")
+        elif "checkpoint_pages" in record.info:
+            pages = record.info.pop("checkpoint_pages")
+            conn.execute(f"PRAGMA wal_autocheckpoint={pages}")
 
     config = Config()
     config.set_main_option(

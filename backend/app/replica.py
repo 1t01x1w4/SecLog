@@ -55,14 +55,67 @@ def segments(directory):
         count = last
 
 
+def verified_segments(ledger, directory, count, head):
+    """Stream canonical authenticated records, requiring an independent checkpoint."""
+    if count < 1:
+        raise IntegrityError("请提供至少一条记录的可信校验点")
+    previous = GENESIS
+    n = 0
+    for path, first, last in segments(directory):
+        with path.open("rb") as f:
+            for n in range(first, last + 1):
+                line = f.readline(65536)
+                row = json.loads(line)
+                if (
+                    not isinstance(row, list)
+                    or len(row) != 7
+                    or encoded(row) + b"\n" != line
+                ):
+                    raise IntegrityError(f"记录格式异常 #{n}")
+                copy = ledger.validate(row, n, previous)
+                previous = copy[-1]
+                if n == count and previous != head:
+                    raise IntegrityError("历史链尾与可信校验点不符")
+                yield copy
+            if f.read(1):
+                raise IntegrityError("分段包含额外记录")
+    if n < count:
+        raise IntegrityError("归档短于可信校验点")
+
+
+def copy_segments(ledger, archive, directory, count, previous, end):
+    while count < end:
+        first, last = count + 1, min(end, count + LIMIT)
+        data, previous = segment(ledger, archive, first, last, previous)
+        if not (directory / ".seclog-archive").is_file():
+            raise OSError("Archive share unavailable")
+        path = directory / f"{first:020}-{last:020}.jsonl"
+        # Never replace an interrupted or conflicting segment on immutable media.
+        with path.open("xb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        compare(path, data)
+        count = last
+    return count
+
+
+def confirm(archive, count):
+    archive.execute(
+        "INSERT INTO replica_head VALUES(1,?) ON CONFLICT(slot) DO UPDATE SET confirmed=excluded.confirmed",
+        (count,),
+    )
+
+
+CREATE_HEAD = "CREATE TABLE IF NOT EXISTS replica_head(slot INTEGER PRIMARY KEY,confirmed INTEGER NOT NULL)"
+
+
 def replicate(ledger, directory):
     """One database per share. Refuse a missing mount, diverging copies or truncation."""
     if not directory.is_absolute() or not (directory / ".seclog-archive").is_file():
         raise OSError("Archive share unavailable")
     with closing(ledger.open_archive()) as archive:
-        archive.execute(
-            "CREATE TABLE IF NOT EXISTS replica_head(slot INTEGER PRIMARY KEY,confirmed INTEGER NOT NULL)"
-        )
+        archive.execute(CREATE_HEAD)
         confirmed = archive.execute(
             "SELECT coalesce(max(confirmed),0) FROM replica_head"
         ).fetchone()[0]
@@ -76,25 +129,10 @@ def replicate(ledger, directory):
             count = last
         if count < confirmed:
             raise IntegrityError("已确认的异机归档被截断")
-        while count < end:
-            first, last = count + 1, min(end, count + LIMIT)
-            data, previous = segment(ledger, archive, first, last, previous)
-            if not (directory / ".seclog-archive").is_file():
-                raise OSError("Archive share unavailable")
-            path = directory / f"{first:020}-{last:020}.jsonl"
-            # Even after a crash never rewrite a possibly partial file on WORM media.
-            with path.open("xb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            compare(path, data)
-            count = last
+        count = copy_segments(ledger, archive, directory, count, previous, end)
         if count > confirmed:
             with archive:
-                archive.execute(
-                    "INSERT INTO replica_head VALUES(1,?) ON CONFLICT(slot) DO UPDATE SET confirmed=excluded.confirmed",
-                    (count,),
-                )
+                confirm(archive, count)
         return count
 
 

@@ -5,7 +5,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {% set number = "IR-%03d"|format(c.id) %}
-<title>{% if chapter is defined and chapter %}{{ chapter.title }} · 第 {{ page }} 页 · {% endif %}{{ number }} · {{ redact(c.title) }} · SecLog</title>
+<title>{% if chapter is defined and chapter %}{{ chapter.title }} · {% if directory is defined %}目录 {{ directory }}{% else %}第 {{ page }} 页{% endif %} · {% endif %}{{ number }} · {{ redact(c.title) }} · SecLog</title>
 <style>
 * {box-sizing:border-box}
 body {margin:0;background:#edf2f4;color:#193445;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
@@ -35,6 +35,13 @@ nav {display:flex;gap:1em;align-items:center;flex-wrap:wrap}
 nav:first-of-type {position:sticky;top:0;box-shadow:0 2px 8px #19344516}
 details {margin-bottom:6px}
 summary {cursor:pointer}
+.catalog {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(254px,100%),1fr));gap:14px;align-items:start;margin-top:18px}
+.volume {padding:14px;border:1px solid #d8e3e6;border-radius:8px}
+.volume p {margin:0 9px 12px;font-size:14px}
+.volume .page-link {display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap}
+.page-link {min-width:165px;margin:4px 2px;padding:9px;background:#ecf6f5;border-radius:4px;text-decoration:none;font-weight:600}
+.page-link:hover,.page-link:focus {text-decoration:underline}
+.page-link small {font-weight:400;display:block}
 a {display:inline-block;color:#006c62;padding:4px 9px}
 a:hover,a:focus {background:#dcf1ec}
 .entry {margin:14px 0;padding-left:14px;border-left:2px solid #dae4e7}
@@ -67,42 +74,53 @@ a:hover,a:focus {background:#dcf1ec}
 <div>{{ c.status }} &nbsp; · &nbsp; 负责人 {{ redact(c.owner) }} &nbsp; · &nbsp; 来源 {{ redact(c.source) }} &nbsp; · &nbsp; 建案 {{ c.created_at }}</div>
 </header>
 <div class="stats">
-<div><b>{{ c.alerts|length }}</b>告警快照</div><div><b>{{ total }}</b>主事件</div>
+<div><b>{{ alert_count if chapter is defined else c.alerts|length }}</b>告警快照</div><div><b>{{ total }}</b>主事件</div>
 <div><b>{{ file_count }}</b>引用文件批次</div><div><b>{{ requests }}</b>应用接受的下载请求</div>
 </div>
 {% macro controls() %}
 <nav>
 <a href="index.html#{{ chapter.key }}">返回目录</a>
+{% if chapter.directories>1 %}<a href="{{ chapter.key }}-index-{{ (page-1)//directory_size+1 }}.html">本组页码</a>{% endif %}
 <strong>{{ chapter.title }} · 第 {{ page }} / {{ chapter.pages }} 页</strong>
 <span>第 {{ (page-1)*page_size+1 }}–{{ [page*page_size,chapter.count]|min }} 条</span>
 {% if page > 1 %}<a rel="prev" href="{{ chapter.key }}-{{ page-1 }}.html">上一页</a>{% endif %}
 {% if page < chapter.pages %}<a rel="next" href="{{ chapter.key }}-{{ page+1 }}.html">下一页</a>{% endif %}
 </nav>
 {% endmacro %}
-{% if chapter is defined and chapter %}
+{% macro alert_line(a) %}
+<div><strong>#{{ a.id }} · {{ a.rule }} v{{ a.version }}</strong> &nbsp; 触发事件 {{ display(a.trigger_id) }}
+{% if not a.current %}<span class="warn">重算前快照，待核对</span>{% endif %}</div>
+{% endmacro %}
+{% if directory is defined %}
+{% include "contents.html.j2" %}
+{% elif chapter is defined and chapter %}
 {{ controls() }}
-{% else %}
-{% if chapter is defined %}
-<section>
-<h2>证据目录</h2>
-<p>每页最多 {{ page_size }} 条。展开页码范围可直接跳转，所有分卷共用一套代号。时间均为 UTC。</p>
-{% for item in chapters %}
-<h3 id="{{ item.key }}"><a href="{{ item.key }}-1.html">{{ item.title }}</a> · {{ item.count }} 条 · {{ item.pages }} 页</h3>
-{% for start in range(1,item.pages+1,50) %}
-{% set end = [start+49,item.pages]|min %}
-<details><summary>第 {{ start }}–{{ end }} 页 · 记录 {{ (start-1)*page_size+1 }}–{{ [end*page_size,item.count]|min }}</summary>
-{% for n in range(start,end+1) %}<a href="{{ item.key }}-{{ n }}.html">{{ n }}</a>{% endfor %}
-</details>
-{% endfor %}
+{% if chapter.key == "alerts" %}
+<section><h2>告警快照</h2>{% for a in alerts %}{{ alert_line(a) }}{% endfor %}</section>
+{% elif chapter.key == "entries" %}
+<section><h2>调查记录</h2>
+<p>按记录编号排列。模拟处置仅供演练。</p>
+{% for r in entries %}
+<div class="entry">
+<small>#{{ r.id }} · {{ r.recorded_at }} · {{ redact(r.author) }} · {{ r.kind }}{% if r.event_id %} · 事件 {{ display(r.source_event_id) }}{% endif %}</small>
+<p>{{ redact(r.content) }}</p>
+{% if r.task %}
+<p>{{ redact(r.task.target) }} · {{ redact(r.task.owner) }} · {{ r.task.approval }}</p>
+{% if r.task.result %}<p>已执行措施（模拟） · {{ display(r.task.executed_at) }} · {{ redact(r.task.result) }} · 复核依据 {{ redact(r.task.verification) }}</p>{% endif %}
+{% endif %}
+</div>
 {% endfor %}
 </section>
 {% endif %}
+{% else %}
+{% if chapter is defined %}{% include "contents.html.j2" %}{% endif %}
 <section>
 <h2>事实与时间线</h2>
-{% for a in c.alerts %}
-<div><strong>#{{ a.id }} · {{ a.rule }} v{{ a.version }}</strong> &nbsp; 触发事件 {{ display(a.trigger_id) }}
-{% if not a.current %}<span class="warn">重算前快照，待核对</span>{% endif %}</div>
-{% endfor %}
+{% if chapter is defined and alert_count>page_size %}
+<p><a href="#alerts">共 {{ alert_count }} 条告警，查看分页快照</a></p>
+{% else %}
+{% for a in c.alerts %}{{ alert_line(a) }}{% endfor %}
+{% endif %}
 <p>时间统一展示为 UTC，等时顺序不表示因果。账号、主机、地址和对象使用报告内代号。Windows 按事件序号定位，其余文件按行号定位。</p>
 {% if audit %}<p>应用侧 {{ users }} 个已识别账号，应用接受 {{ requests }} 次下载请求，涉及 {{ objects }} 个不同对象。</p>{% endif %}
 {% if ssh %}<p>SSH 认证失败 {{ failed }} 次，成功 {{ accepted }} 次。失败账号仅代表尝试使用的名称。</p>{% endif %}
@@ -171,9 +189,12 @@ a:hover,a:focus {background:#dcf1ec}
 </section>
 {% endif %}
 {% if chapter is defined and chapter %}
-{{ controls() }}
+{% if directory is not defined %}{{ controls() }}{% endif %}
 {% else %}
-{% for name,kinds in sections %}
+{% if chapter is defined and entry_count>page_size %}
+<section><h2>调查记录</h2><a href="#entries">共 {{ entry_count }} 条，查看分页记录与结论</a></section>
+{% endif %}
+{% for name,kinds in sections if chapter is not defined or entry_count<=page_size or name.startswith("未知") %}
 <section>
 <h2>{{ name }}</h2>
 {% if name.startswith("未知") %}
@@ -191,7 +212,7 @@ a:hover,a:focus {background:#dcf1ec}
 {% if r.task %}<p>{{ redact(r.task.target) }} · {{ redact(r.task.owner) }} · {{ r.task.approval }}</p>{% endif %}
 {% endif %}
 </div>
-{% else %}<p>暂无记录。</p>{% endfor %}
+{% else %}{% if chapter is not defined or entry_count<=page_size %}<p>暂无记录。</p>{% endif %}{% endfor %}
 </section>
 {% endfor %}
 <section>

@@ -104,8 +104,10 @@ onUnmounted(() => {
                 ><span v-if="j.result.generation"
                   >第 {{ j.result.generation }} 代 · </span
                 >{{ modes[j.result.mode] }} · 核对 {{ j.result.scanned }} 条 ·
-                新增 {{ j.result.added }} · 转历史
-                {{ j.result.superseded }}</template
+                新增 {{ j.result.added }} · 转历史 {{ j.result.superseded
+                }}<span v-if="j.result.write_ms !== undefined">
+                  · 写回 {{ j.result.write_ms }} ms</span
+                ></template
               ><template v-else>{{
                 j.error || (j.full ? "强制全量" : "自动选择")
               }}</template

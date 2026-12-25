@@ -10,7 +10,8 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoes
 
 from .access import audit
 from .book import bundle
-from .cases import case_info
+from .case_access import get_case
+from .cases import case_info, history_counts
 from .db import Store, transaction
 from .evidence import case_total, session
 from .report_data import formatters, main_rows, summarize, windows_rows
@@ -79,7 +80,7 @@ def chunks(db, case, *, html=False, paged=False):
             **formatters(scratch, lengths, plain if html else clean),
         )
         if paged:
-            yield from bundle(template, context, encode)
+            yield from bundle(db, template, context, encode)
         else:
             yield from encode(template.generate(**context))
 
@@ -107,7 +108,7 @@ def paged_report(cid: int, db: ReportDB, request: Request):
 def download(db, case, *, html=False):
     ext = "html" if html else "md"
     return StreamingResponse(
-        chunks(db, case, html=html),
+        chunks(db, case_info(db, case["id"]), html=html),
         media_type="text/html" if html else "text/markdown",
         headers={
             "Content-Disposition": f'attachment; filename="IR-{case["id"]:03}.{ext}"'
@@ -116,7 +117,7 @@ def download(db, case, *, html=False):
 
 
 def report_case(cid, db, request, preview=False):
-    case = case_info(db, cid)
+    case = get_case(db, cid)
     with transaction(request.app.state.engine, True) as log:
         audit(
             log,
@@ -133,11 +134,16 @@ def html_report(cid: int, db: ReportDB, request: Request):
 
 def report(cid: int, db: ReportDB, request: Request, preview: bool = False):
     case = report_case(cid, db, request, preview)
-    if preview and (total := case_total(db, cid)) > PREVIEW_SIZE:
+    if not preview:
+        return download(db, case)
+    counts = history_counts(db, cid)
+    total = case_total(db, cid)
+    if max(total, *counts.values()) > PREVIEW_SIZE:
         # Preview has no free text, identifiers of people, or mutable links.
         lines = [
             f"# IR-{cid:03} · 时间线预览",
-            f"共 {total} 条主事件，仅预览前 {PREVIEW_SIZE} 条。下载可获取完整报告。",
+            f"共 {total} 条主事件，{counts['alert_count']} 条告警，{counts['entry_count']} 条调查记录。",
+            f"仅预览前 {min(PREVIEW_SIZE, total)} 条主事件。下载可获取完整报告。",
             "| UTC | 原事件 | 角色 | 操作 | 批次 / 位置 |",
             "|---|---|---|---|---|",
         ]

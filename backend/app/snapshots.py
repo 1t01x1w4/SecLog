@@ -90,13 +90,12 @@ def snapshot(db, source, span):
     return start, h.hexdigest(), None
 
 
-def lookup(db, keys, *, staged=False):
-    table, identifier = ("new_alerts", "rowid") if staged else ("alerts", "id")
+def lookup(db, keys):
     marks = ",".join("?" for _ in keys)
     return {
         (fp, signature): aid
         for fp, signature, aid in db.run(
-            f"SELECT fingerprint,snapshot,{identifier} FROM {table} WHERE fingerprint IN ({marks})",
+            f"SELECT fingerprint,snapshot,id FROM alerts WHERE fingerprint IN ({marks})",
             tuple(fp for fp, _ in keys),
         )
         if (fp, signature) in keys
@@ -132,12 +131,18 @@ def flush(db, source, pending, settings):
                 *key,
             )
 
-    db.insert_many(
-        "new_alerts" if db.staged else "alerts",
-        ALERT_FIELDS,
-        alerts(),
-    )
-    ids = lookup(db, fresh, staged=db.staged)
+    if db.staged:
+        # Assign stable local IDs once. The final table still enforces uniqueness.
+        ids = {key: i for i, key in enumerate(fresh, db.next_alert)}
+        db.insert_many(
+            "new_alerts",
+            "rowid," + ALERT_FIELDS,
+            ((i, *row) for i, row in enumerate(alerts(), db.next_alert)),
+        )
+        db.next_alert += len(fresh)
+    else:
+        db.insert_many("alerts", ALERT_FIELDS, alerts())
+        ids = lookup(db, fresh)
 
     def evidence():
         for key, (span, _, refs) in fresh.items():

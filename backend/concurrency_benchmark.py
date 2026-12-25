@@ -55,6 +55,7 @@ def probe(engine):
         "seconds": round(elapsed, 3),
         "mode": result["mode"],
         "scanned": result["scanned"],
+        "write_ms": result.get("write_ms", 0),
         "probes": len(writes),
         "writes_under_100ms": sum(v < 100 for v in writes),
         "max_read_ms": round(max(reads, default=0), 2),
@@ -83,6 +84,18 @@ def run(size, extra):
             result["initial"] = probe(engine)
             result["delta_s"] = load(engine, root, size, extra)
             result["append"] = probe(engine)
+            # Every synthetic R02 group has exactly three distinct downloads.
+            # Check that local-to-global ID translation preserved the actual references.
+            with transaction(engine) as db:
+                bad = db.run("""SELECT a.id FROM alerts a
+                    LEFT JOIN alert_events ae ON ae.alert_id=a.id
+                    LEFT JOIN events e ON e.id=ae.event_id
+                    WHERE a.current=1 AND a.rule='R02' GROUP BY a.id
+                    HAVING count(e.id)<>3 OR min(e.actor_id=a.group_key)<>1
+                       OR min(e.correlation IS ae.correlation AND e.peers IS ae.peers)<>1
+                    LIMIT 1""").first()
+                assert bad is None, bad
+                assert not db.run("PRAGMA foreign_key_check").first()
             before = checksum(engine)
             result["unchanged"] = probe(engine)
             full = measure(engine, size + extra, full=True)

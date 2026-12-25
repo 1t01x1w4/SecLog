@@ -42,7 +42,8 @@ function download(ext: "html" | "md" | "zip") {
     <p>
       下方为 Markdown 预览。HTML
       按当前案件生成，可离线查看和打印。大型案件推荐下载分页报告，完整解压后打开
-      index.html，每页最多 500 条。分享前请核对自由文本、人员名称和事件编号。
+      index.html。超过 500
+      条的告警和调查记录会单独分页，可按目录中的记录范围跳转。分享前请核对自由文本、人员名称和事件编号。
     </p>
     <pre>{{ report }}</pre>
   </section>

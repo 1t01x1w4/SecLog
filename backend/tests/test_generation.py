@@ -49,7 +49,8 @@ def test_visibility_during_publication(client, monkeypatch, conflict):
     try:
         assert written.wait(10)
         with transaction(c.app.state.engine) as db:
-            assert db.run("SELECT count(*) FROM previous_events").scalar() > 0
+            assert db.run("SELECT count(*) FROM previous_empty").scalar() > 0
+            assert not db.rows("SELECT * FROM previous_events")
             assert db.run("SELECT count(*) FROM previous_alerts").scalar() > 0
             new = db.run("SELECT max(id) FROM alerts").scalar()
         assert events(c) == before
@@ -80,6 +81,75 @@ def test_visibility_during_publication(client, monkeypatch, conflict):
         assert wait(c, submit(c))["result"]["generation"] == num
 
 
+def test_sparse_or_existing_links_keep_individual_undo_rows(client):
+    upload(client, APP, kind="audit")
+    engine = client.app.state.engine
+    with transaction(engine, True) as db:
+        db.run("UPDATE events SET peers='prior' WHERE id IN (1,4)")
+        db.run(
+            "INSERT INTO jobs(source,full,actor,state,created) VALUES('demo',0,'test','running','now')"
+        )
+        generations.reserve(db, {"id": 1, **SOURCE})
+        db.run(
+            "CREATE TEMP TABLE projections(id INTEGER PRIMARY KEY,correlation,peers,had_values)"
+        )
+        db.run("""INSERT INTO projections SELECT id,NULL,'new',peers IS NOT NULL FROM events
+                  WHERE id IN (1,2,3,5,6,7)""")
+        for start, compact in ((0, False), (2, False), (5, True)):
+            bounds = generations.chunk_bounds(db, "projections", start, 2)
+            assert bounds[-1] == compact
+            generations.write_events(db, *bounds)
+        assert db.run("SELECT count(*) FROM previous_events").scalar() == 4
+        assert db.run("SELECT count(*) FROM previous_empty").scalar() == 1
+        db.run("DROP TABLE projections")
+    query = "SELECT id,peers,correlation FROM events WHERE id<=7 ORDER BY id"
+    with transaction(engine) as db:
+        rows = db.rows(query)
+        generations.restore_page(db, rows)
+        assert [r["peers"] for r in rows] == [
+            "prior",
+            None,
+            None,
+            "prior",
+            None,
+            None,
+            None,
+        ]
+    with engine.connect() as conn:
+        generations.recover(conn)
+    with transaction(engine) as db:
+        assert db.rows(query) == rows
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_checkpoint_during_publication(client, monkeypatch, fail):
+    prepare(client)
+    engine = client.app.state.engine
+    with engine.connect() as conn:
+        original = conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar()
+    before = events(client)
+    seen = []
+    original_checkpoint = generations.checkpoint
+
+    def check(engine):
+        with engine.connect() as conn:
+            assert conn.info["checkpointing"].is_set()
+            seen.append(conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar())
+        if fail:
+            raise RuntimeError("interrupted checkpoint")
+        original_checkpoint(engine)
+
+    monkeypatch.setattr(generations, "CHECKPOINT_THRESHOLD", 1)
+    monkeypatch.setattr(generations, "checkpoint", check)
+    job = wait(client, submit(client))
+    assert seen and set(seen) == {8192}
+    assert job["state"] == ("failed" if fail else "done")
+    assert (events(client) == before) == fail
+    with engine.connect() as conn:
+        assert not conn.info["checkpointing"].is_set()
+        assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar() == original
+
+
 @pytest.mark.parametrize("published", [False, True])
 def test_restart_recovery(client, monkeypatch, published):
     c = client
@@ -104,7 +174,12 @@ def test_restart_recovery(client, monkeypatch, published):
     assert (events(c) != before) == published
     with transaction(engine) as db:
         assert not db.rows("PRAGMA foreign_key_check")
-        for table in ("publication", "previous_events", "previous_alerts"):
+        for table in (
+            "publication",
+            "previous_empty",
+            "previous_events",
+            "previous_alerts",
+        ):
             assert not db.rows(f"SELECT * FROM {table}")
         if not published:
             assert db.run("SELECT count(*) FROM alerts WHERE current=0").scalar() == 0

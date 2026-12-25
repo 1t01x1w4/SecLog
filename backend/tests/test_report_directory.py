@@ -1,0 +1,96 @@
+"""Check the compact index and every offline link without a browser or network."""
+
+import re
+from io import BytesIO
+from zipfile import ZipFile
+
+import pytest
+from test_timeline import create_case, sample
+
+from app import book, reports
+from app.db import transaction
+from case_benchmark import seed_history
+
+
+def test_history_pagination_and_links(client, monkeypatch):
+    c = client
+    create_case(c, sample(501))
+    with transaction(c.app.state.engine, True) as db:
+        seed_history(db, 500)
+        db.run(
+            "UPDATE case_entries SET content=? WHERE id=501",
+            ("<script> bench-user 192.0.2.10 obj-100",),
+        )
+    # Small directory size exercises the second level with just two pages.
+    monkeypatch.setattr(book, "DIRECTORY_SIZE", 1)
+
+    def reject_materialization(*args):
+        pytest.fail("paged exports must not fetch the entire case history")
+
+    monkeypatch.setattr(reports, "case_info", reject_materialization)
+    url = "/api/cases/1/report."
+    preview = c.get(url + "md?preview=true").text
+    assert "501 条告警" in preview and "501 条调查记录" in preview
+    result = c.get(url + "zip")
+    assert result.is_success
+    with ZipFile(BytesIO(result.content)) as z:
+        pages = {p: z.read(p).decode() for p in z.namelist()}
+    assert len(pages) == 13
+    index = pages["index.html"]
+    assert "Note-" not in index and "触发事件" not in index
+    for name, html in pages.items():
+        for url in re.findall(r'href="([^"]+)"', html):
+            filename, _, anchor = url.partition("#")
+            target = pages[filename or name]
+            if anchor:
+                assert f'id="{anchor}"' in target
+        assert all(
+            s not in html for s in ("bench-user", "192.0.2.10", "obj-100", "<script>")
+        )
+    for key in ("alerts", "entries", "events"):
+        assert f"{key}-index-2.html" in index
+        assert f"{key}-2.html" in pages[f"{key}-index-2.html"]
+        assert "下一组" in pages[f"{key}-index-1.html"]
+        assert "上一组" in pages[f"{key}-index-2.html"]
+        assert "下一页" not in pages[f"{key}-2.html"]
+        assert "上一页" in pages[f"{key}-2.html"]
+    assert pages["alerts-1.html"].count("触发事件") == 500
+    assert "重算前快照" in pages["alerts-2.html"]
+    assert pages["entries-1.html"].count('class="entry"') == 500
+    assert (
+        "&lt;script&gt;" in pages["entries-2.html"]
+        and "#501" in pages["entries-2.html"]
+    )
+    assert "report.zip" in c.get("/api/audit").text
+
+
+def test_task_in_last_page_and_small_event_preview(client, monkeypatch):
+    create_case(client, sample(5))
+    monkeypatch.setattr(book, "PAGE_SIZE", 2)
+    with transaction(client.app.state.engine, True) as db:
+        db.insert_many(
+            "case_entries",
+            "case_id,kind,author,recorded_at,content",
+            ((1, "笔记", "Test", "now", f"note-{i}") for i in range(51)),
+        )
+    body = {
+        "author": "Test",
+        "kind": "任务",
+        "content": "review",
+        "task": {
+            "target": "check",
+            "owner": "A",
+            "approval": "已批准",
+            "executed_at": "2026-01-01T00:00:00Z",
+            "result": "confirmed",
+            "verification": "reviewed",
+        },
+    }
+    client.post("/api/cases/1/entries", json=body).raise_for_status()
+    assert "53 条调查记录" in client.get("/api/cases/1/report.md?preview=true").text
+    with ZipFile(BytesIO(client.get("/api/cases/1/report.zip").content)) as z:
+        assert "alerts-1.html" not in z.namelist()
+        page = z.read("entries-27.html").decode()
+        assert (
+            "confirmed" in page and "reviewed" in page and "已执行措施（模拟）" in page
+        )

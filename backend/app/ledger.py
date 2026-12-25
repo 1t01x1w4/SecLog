@@ -12,6 +12,7 @@ from itertools import zip_longest
 from fastapi import HTTPException
 
 FIELDS = "id,recorded,actor,action,target,status"
+CREATE_RECORDS = "CREATE TABLE records(id INTEGER PRIMARY KEY,payload BLOB NOT NULL,tag TEXT NOT NULL)"
 GENESIS = "0" * 64
 
 
@@ -39,11 +40,12 @@ class Ledger:
             self.key, previous.encode("ascii") + encoded(values), "sha256"
         ).hex()
 
-    def open_archive(self):
+    def open_archive(self, *, read_only=False):
         if not hmac.compare_digest(self.key, self.secret.read_bytes()):
             raise IntegrityError("审计密钥已变更")
+        mode = "ro" if read_only else "rw"
         return sqlite3.connect(
-            self.archive.resolve().as_uri() + "?mode=rw", uri=True, timeout=60
+            self.archive.resolve().as_uri() + "?mode=" + mode, uri=True, timeout=60
         )
 
     def initialize(self, conn, upgrade):
@@ -66,9 +68,7 @@ class Ledger:
                     os.fsync(out.fileno())
             if not self.archive.exists():
                 with closing(sqlite3.connect(self.archive)) as archive:
-                    archive.execute(
-                        "CREATE TABLE records(id INTEGER PRIMARY KEY,payload BLOB NOT NULL,tag TEXT NOT NULL)"
-                    )
+                    archive.execute(CREATE_RECORDS)
         self.load_key()
         if upgrade:
             previous = GENESIS

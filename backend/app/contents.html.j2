@@ -1,0 +1,43 @@
+{% macro interval(first,last) -%}{{ first }}{% if last>first %}–{{ last }}{% endif %}{%- endmacro %}
+{% macro links(item,number) %}
+{% set first = (number-1)*directory_size+1 %}
+{% set last = [number*directory_size,item.pages]|min %}
+{% for n in range(first,last+1) %}
+<a class="page-link" href="{{ item.key }}-{{ n }}.html">第 {{ n }} 页 <small>记录 {{ interval((n-1)*page_size+1,[n*page_size,item.count]|min) }}</small></a>
+{% endfor %}
+{% endmacro %}
+
+{% if directory is defined %}
+<nav>
+<a href="index.html#{{ chapter.key }}">返回目录</a>
+<strong>{{ chapter.title }} · 页码目录 {{ directory }} / {{ chapter.directories }}</strong>
+{% if directory>1 %}<a href="{{ chapter.key }}-index-{{ directory-1 }}.html">上一组</a>{% endif %}
+{% if directory<chapter.directories %}<a href="{{ chapter.key }}-index-{{ directory+1 }}.html">下一组</a>{% endif %}
+</nav>
+<section><h2>{{ chapter.title }}</h2>
+{{ links(chapter,directory) }}
+</section>
+{% else %}
+<section>
+<h2>证据目录</h2>
+<p>每页最多 {{ page_size }} 条，按记录范围跳转。所有分卷共用一套代号。时间均为 UTC。</p>
+<div class="catalog">
+{% for item in chapters %}
+<div class="volume">
+<h3 id="{{ item.key }}"><a href="{{ item.key }}-1.html">{{ item.title }}</a></h3>
+<p>{{ item.count }} 条 · {{ item.pages }} 页</p>
+{% if item.directories == 1 %}
+<details><summary>展开页码 · 记录 1–{{ item.count }}</summary>
+{{ links(item,1) }}
+</details>
+{% else %}
+{% for n in range(1,item.directories+1) %}
+<a class="page-link" href="{{ item.key }}-index-{{ n }}.html">第 {{ interval((n-1)*directory_size+1,[n*directory_size,item.pages]|min) }} 页
+<small>记录 {{ interval((n-1)*directory_size*page_size+1,[n*directory_size*page_size,item.count]|min) }}</small></a>
+{% endfor %}
+{% endif %}
+</div>
+{% endfor %}
+</div>
+</section>
+{% endif %}

@@ -151,7 +151,12 @@ def project(db, source, summary, after, has_gateway, kinds):
             changed = link != old_link or peer != old_peer
             existing = incremental and num <= after
             if changed:
-                updates.append((link, peer, num))
+                if db.staged:
+                    updates.append(
+                        (link, peer, num, old_link is not None or old_peer is not None)
+                    )
+                else:
+                    updates.append((link, peer, num))
             if not existing or changed:
                 if e["kind"] == "audit":
                     if existing:
@@ -163,7 +168,9 @@ def project(db, source, summary, after, has_gateway, kinds):
                     dirty.add((e["detector"], e["rule_group"], trigger))
         if updates:
             if db.staged:
-                db.insert_many("projections", "correlation,peers,id", updates)
+                db.insert_many(
+                    "projections", "correlation,peers,id,had_values", updates
+                )
             else:
                 db.run("UPDATE events SET correlation=?,peers=? WHERE id=?", updates)
         if dirty:

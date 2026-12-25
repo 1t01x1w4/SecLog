@@ -24,6 +24,7 @@ export type Job = {
   result: null | {
     mode: keyof typeof modes;
     generation?: number;
+    write_ms?: number;
     scanned: number;
     added: number;
     superseded: number;

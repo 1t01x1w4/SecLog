@@ -1,6 +1,7 @@
 """Compute against a WAL snapshot. Only publish a still-current result."""
 
 from contextlib import contextmanager
+from time import perf_counter
 
 from .db import unit
 from .generations import ALERT_FIELDS, recover, reserve, write_chunks
@@ -23,11 +24,11 @@ def inputs(db, source):
 
 def prepare(db):
     db.staged = True
-    db.run("CREATE TEMP TABLE projections(id INTEGER PRIMARY KEY,correlation,peers)")
-    db.run(f"CREATE TEMP TABLE new_alerts AS SELECT {ALERT_FIELDS} FROM alerts WHERE 0")
     db.run(
-        "CREATE UNIQUE INDEX temp.new_fingerprints ON new_alerts(fingerprint,snapshot)"
+        "CREATE TEMP TABLE projections(id INTEGER PRIMARY KEY,correlation,peers,had_values)"
     )
+    db.run(f"CREATE TEMP TABLE new_alerts AS SELECT {ALERT_FIELDS} FROM alerts WHERE 0")
+    db.next_alert = 1
     db.run("CREATE TEMP TABLE new_refs(alert_id,event_id,role,correlation,peers)")
     db.run("CREATE TEMP TABLE revived(id INTEGER PRIMARY KEY)")
 
@@ -86,7 +87,12 @@ def staged_analysis(engine, job, analyze):
                     validate(db)
                     base = reserve(db, job)
                 reserved = True
+                # Limit the larger index cache to the private writer after calculation.
+                with conn.begin():
+                    conn.exec_driver_sql("PRAGMA cache_size=-24576")
+                start = perf_counter()
                 write_chunks(conn, base)
+                result["write_ms"] = round((perf_counter() - start) * 1000, 2)
                 result["generation"] = job["id"]
             elif original[2] and original[2].generation is not None:
                 result["generation"] = original[2].generation
