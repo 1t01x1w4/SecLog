@@ -1,3 +1,4 @@
+import asyncio
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -26,13 +27,21 @@ def create_app(root=None, *, archive_dir=None):
     async def lifespan(app):
         app.state.root = root or Path(os.environ.get("SECLOG_DATA", ROOT / "var"))
         app.state.engine = database(app.state.root)
+        # Queue bursts asynchronously before a sync dependency borrows a
+        # thread and connection. Leave pool capacity for readers and jobs.
+        app.state.writes = asyncio.Semaphore(10)
         with transaction(app.state.engine) as db:
             directory = (
                 os.getenv("SECLOG_ARCHIVE_DIR")
                 if root is None and archive_dir is None
                 else archive_dir
             )
-            app.state.replica = Replica(db.ledger, directory)
+            volume_id = (
+                os.getenv("SECLOG_ARCHIVE_ID")
+                if root is None and archive_dir is None
+                else None
+            )
+            app.state.replica = Replica(db.ledger, directory, volume_id)
             app.state.setup = (
                 None
                 if db.run("SELECT 1 FROM users LIMIT 1").first()
@@ -84,7 +93,10 @@ def create_app(root=None, *, archive_dir=None):
                 return JSONResponse(
                     {"detail": "请使用固定长度请求，日志文件上限 20 MiB"}, 413
                 )
-        response = await call_next(request)
+            async with request.app.state.writes:
+                response = await call_next(request)
+        else:
+            response = await call_next(request)
         if (
             400 <= response.status_code < 500
             and hasattr(request.state, "user")

@@ -95,6 +95,74 @@ def test_missing_mount_and_damaged_segment(client, share):
     assert file.read_bytes() == b"partial"
 
 
+def test_retry_backoff_identity_and_durable_progress(client, share):
+    with transaction(client.app.state.engine) as db:
+        ledger = db.ledger
+    marker = share / ".seclog-archive"
+    marker.write_bytes(b"test-volume\r\n")
+    service = replica.Replica(ledger, share, "test-volume")
+    assert service.synchronize() == replica.INTERVAL
+    assert service.status["count"] == 2
+    marker.unlink()
+    service = replica.Replica(ledger, share, "test-volume")
+    for delay in (5, 10, 20, 40, 80, 160, 300, 300):
+        assert service.synchronize() == delay
+        assert service.status["count"] == 2 and not service.status["blocked"]
+    with transaction(client.app.state.engine, True) as db:
+        audit(db, "test", "extra")
+    marker.write_bytes(b"wrong")
+    assert service.synchronize() is None and service.status["blocked"]
+    assert len(list(share.glob("*.jsonl"))) == 1
+    marker.write_bytes(b"test-volume\n")
+    assert service.synchronize() == replica.INTERVAL
+    assert service.status["count"] == 3
+    assert not service.status["failures"] and not service.status["error"]
+    latest = sorted(share.glob("*.jsonl"))[-1]
+    latest.write_bytes(b"partial")
+    assert service.synchronize() is None and service.status["blocked"]
+    assert latest.read_bytes() == b"partial"
+
+
+def test_remount_before_confirmation_preserves_watermark(client, share, monkeypatch):
+    with transaction(client.app.state.engine) as db:
+        ledger = db.ledger
+    marker = share / ".seclog-archive"
+    marker.write_bytes(b"test-a")
+    service = replica.Replica(ledger, share, "test-a")
+    original = replica.compare
+
+    def remount(path, data):
+        original(path, data)
+        marker.write_bytes(b"test-b")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(replica, "compare", remount)
+        assert service.synchronize() is None
+    assert service.status["blocked"]
+    assert replica.Replica(ledger, share, "test-a").status["count"] == 0
+    marker.write_bytes(b"test-a")
+    assert service.synchronize() == replica.INTERVAL
+    assert service.status["count"] == 2
+
+
+def test_retry_after_uncertain_write(client, share, monkeypatch):
+    with transaction(client.app.state.engine) as db:
+        ledger = db.ledger
+    service = replica.Replica(ledger, share)
+
+    def disconnected(*args):
+        raise OSError("temporary network error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(replica, "compare", disconnected)
+        assert service.synchronize() == replica.RETRY
+    assert service.status["count"] == 0
+    file = next(share.glob("*.jsonl"))
+    stamp = file.stat().st_mtime_ns
+    assert service.synchronize() == replica.INTERVAL
+    assert service.status["count"] == 2 and file.stat().st_mtime_ns == stamp
+
+
 def test_manual_sync_outside_business_transaction(client, share, monkeypatch):
     url = "/api/audit/replica"
     assert not client.get(url).json()["enabled"]

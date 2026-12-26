@@ -66,6 +66,9 @@ def test_scope_permissions_and_revocation(client):
     assert c.get("/api/cases").json() == []
     for path in (
         "cases/1",
+        "cases/1/timeline",
+        "cases/1/history/entries",
+        "cases/1/history/alerts",
         "cases/1/report.md",
         "cases/1/report.md?preview=true",
         "cases/1/report.html",
@@ -101,7 +104,10 @@ def test_scope_permissions_and_revocation(client):
     grant("edit")
     case = c.post("/api/cases/1/entries", json=note).json()
     assert case["entries"][-1]["author"] == "other"
+    history_url = "/api/cases/1/history/entries?size=1&before=2"
+    assert c.get(history_url).json()["items"][0]["kind"] == "关联"
     grant("remove")
+    assert c.get(history_url).status_code == 404
     assert c.get("/api/cases/1").status_code == 404
     assert c.get("/api/alerts/1").status_code == 404
     switch(admin)

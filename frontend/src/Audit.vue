@@ -53,6 +53,10 @@ async function load(n: number) {
 }
 type Replica = {
   enabled: boolean;
+  pinned: boolean;
+  failures: number;
+  blocked: boolean;
+  retry_seconds: number | null;
   running: boolean;
   count: number;
   total: number;
@@ -104,7 +108,7 @@ onUnmounted(() => {
     </p>
     <p v-else role="alert" class="pending">校验失败 · {{ check.error }}</p>
     <div class="row" v-if="replica?.enabled">
-      <h3>异机归档</h3>
+      <h3>异机归档 · {{ replica.pinned ? "已配置卷标识" : "未绑定卷标识" }}</h3>
       <span
         >上次确认 {{ replica.count }} / {{ replica.total }} 条 ·
         {{
@@ -116,9 +120,12 @@ onUnmounted(() => {
       </button>
     </div>
     <p v-if="replica?.error" role="alert" class="pending">
-      {{
-        replica.error
-      }}。共享恢复后将自动重试。若分段损坏或缺失，请保留现场并按恢复指南离线核验。
+      {{ replica.error }}。连续失败 {{ replica.failures }} 次。<template
+        v-if="replica.blocked"
+        >已暂停自动重试，请保留现场，按恢复指南核验后点击「校验并同步」。</template
+      ><template v-else-if="replica.retry_seconds"
+        >本轮重试间隔 {{ replica.retry_seconds }} 秒。</template
+      >
     </p>
     <p v-if="replica && !replica.enabled">
       异机归档未启用。当前仅校验本机归档。

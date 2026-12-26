@@ -103,6 +103,7 @@ def lookup(db, keys):
 
 
 def flush(db, source, pending, settings):
+    db.yield_to_writers()
     known = lookup(db, pending)
     if known:
         ids = [(aid,) for aid in known.values()]

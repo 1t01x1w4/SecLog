@@ -10,7 +10,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from app.ledger import CREATE_RECORDS, FIELDS, GENESIS, IntegrityError, Ledger
-from app.replica import CREATE_HEAD, confirm, copy_segments, verified_segments
+from app.replica import (
+    CREATE_HEAD,
+    confirm,
+    confirmed_count,
+    copy_segments,
+    verified_segments,
+)
 from verify_archive import verify
 
 
@@ -82,6 +88,7 @@ def reseed(root, directory, count, head, *, apply=False):
     marker = directory / ".seclog-archive"
     if (
         not directory.is_absolute()
+        or directory.is_symlink()
         or not marker.is_file()
         or marker.is_symlink()
         or any(p != marker for p in directory.iterdir())
@@ -99,14 +106,8 @@ def reseed(root, directory, count, head, *, apply=False):
             raise IntegrityError("可信校验点不匹配")
         copies = archive.execute("SELECT id,payload,tag FROM records ORDER BY id")
         rows, _ = reconcile(root, ledger, copies)
-        if archive.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='replica_head'"
-        ).fetchone():
-            confirmed = archive.execute(
-                "SELECT coalesce(max(confirmed),0) FROM replica_head"
-            ).fetchone()[0]
-            if rows < confirmed:
-                raise IntegrityError("本机记录少于已确认的异机归档")
+        if rows < confirmed_count(archive):
+            raise IntegrityError("本机记录少于已确认的异机归档")
         if apply:
             copy_segments(ledger, archive, directory, 0, GENESIS, rows)
             if verify(ledger, directory, count, head)["count"] != rows:

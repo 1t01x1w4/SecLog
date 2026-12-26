@@ -142,7 +142,8 @@ def test_checkpoint_during_publication(client, monkeypatch, fail):
     monkeypatch.setattr(generations, "CHECKPOINT_THRESHOLD", 1)
     monkeypatch.setattr(generations, "checkpoint", check)
     job = wait(client, submit(client))
-    assert seen and set(seen) == {8192}
+    # Only the detached publisher keeps the automatic fallback.
+    assert seen and set(seen) == {0}
     assert job["state"] == ("failed" if fail else "done")
     assert (events(client) == before) == fail
     with engine.connect() as conn:

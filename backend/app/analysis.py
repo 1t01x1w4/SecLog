@@ -138,6 +138,7 @@ def project(db, source, summary, after, has_gateway, kinds):
     scanned = 0
     counts = summary["correlations"]
     for page in blocks(rows, PAGE_SIZE):
+        db.yield_to_writers()
         scanned += len(page)
         audit = [e for e in page if e["kind"] == "audit"]
         links = correlate(db, source, audit) if has_gateway and audit else {}

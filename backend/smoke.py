@@ -288,7 +288,7 @@ def exercise_pages(page, url, output):
         == 1
     )
     aid = page.request.get(api + "alerts?source=pages").json()["items"][0]["id"]
-    assert page.request.post(
+    created = page.request.post(
         api + "cases",
         headers=headers,
         data={
@@ -298,7 +298,15 @@ def exercise_pages(page, url, output):
             "title": "时间线分页",
             "alert_ids": [aid],
         },
-    ).ok
+    )
+    assert created.ok
+    cid = created.json()["id"]
+    for i in range(52):
+        assert page.request.post(
+            f"{api}cases/{cid}/entries",
+            headers=headers,
+            data={"author": "Test", "kind": "笔记", "content": f"分页记录-{i:02}"},
+        ).ok
     page.emulate_media(media="screen")
     page.set_viewport_size({"width": 390, "height": 844})
     page.goto(url)
@@ -306,17 +314,31 @@ def exercise_pages(page, url, output):
     buttons = page.locator(".track button")
     expect(buttons).to_have_count(50)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    history = page.get_by_role("group", name="调查历史", exact=True)
+    expect(history).to_contain_text("第 1 / 3 页")
+    expect(page.get_by_text("分页记录-00", exact=True)).to_have_count(0)
     page.get_by_label("调查内容").fill("末页核对")
+    history.get_by_text("更早").click()
+    expect(history).to_contain_text("第 2 / 3 页")
+    history.get_by_text("更早").click()
+    expect(page.get_by_text("分页记录-00", exact=True)).to_be_visible()
+    expect(history.get_by_text("更早")).to_be_disabled()
+    history.get_by_text("较新").click()
+    expect(history).to_contain_text("第 2 / 3 页")
+    expect(page.get_by_label("调查内容")).to_have_value("末页核对")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     pager = page.locator(".timeline-pages")
     pager.locator(".btn-next").click()
     expect(buttons.first).to_contain_text("#T050")
     pager.locator("input").fill("11")
     pager.locator("input").press("Enter")
     expect(buttons).to_have_count(5)
+    expect(history).to_contain_text("第 2 / 3 页")
     buttons.last.click()
     page.get_by_role("button", name="保存记录", exact=True).click()
     expect(page.get_by_label("调查内容")).to_have_value("")
     expect(pager).to_contain_text("第 11 / 11 页")
+    expect(history).to_contain_text("第 1 / 3 页")
     pager.locator(".btn-prev").click()
     expect(buttons.first).to_contain_text("#T450")
     expect(page.locator("small").filter(has_text="· #T504")).to_be_visible()

@@ -1,9 +1,11 @@
 import sqlite3
-from contextlib import contextmanager
+from collections import deque
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from itertools import chain, islice
 from pathlib import Path
 from threading import Event, Lock
+from time import perf_counter
 from typing import LiteralString
 
 from alembic import command
@@ -26,10 +28,13 @@ def database(root):
     engine = create_engine(
         URL.create("sqlite", database=str(root / "seclog.db")),
         connect_args={"timeout": 60},
+        # Reuse connections across bursts without increasing the 15-connection cap.
+        pool_size=10,
+        max_overflow=5,
     )
 
     ledger = Ledger(root)
-    admission = Lock()
+    admission = WriterQueue()
     checkpointing = Event()
 
     @event.listens_for(engine, "connect")
@@ -51,7 +56,8 @@ def database(root):
                 record.info["checkpoint_pages"] = conn.execute(
                     "PRAGMA wal_autocheckpoint"
                 ).fetchone()[0]
-                conn.execute(f"PRAGMA wal_autocheckpoint={PUBLICATION_WAL_PAGES}")
+                # The detached publisher retains its own automatic fallback.
+                conn.execute("PRAGMA wal_autocheckpoint=0")
         elif "checkpoint_pages" in record.info:
             pages = record.info.pop("checkpoint_pages")
             conn.execute(f"PRAGMA wal_autocheckpoint={pages}")
@@ -83,32 +89,54 @@ def transaction(engine, write=False, *, wait_for_writer=False):
         yield db
 
 
+class WriterQueue:
+    """One FIFO per engine. Handoff after commit or rollback, before archive I/O."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.queue = deque()
+        self.idle = Event()
+        self.idle.set()
+
+    @contextmanager
+    def turn(self, timeout=60):
+        ticket = Event()
+        with self.lock:
+            self.idle.clear()
+            self.queue.append(ticket)
+            if len(self.queue) == 1:
+                ticket.set()
+        try:
+            if not ticket.wait(timeout):
+                raise HTTPException(503, "数据写入繁忙，请稍后重试")
+            yield
+        finally:
+            with self.lock:
+                self.queue.remove(ticket)
+                if self.queue:
+                    self.queue[0].set()
+                else:
+                    self.idle.set()
+
+
 def begin_write(conn, wait):
-    # Serialize admission only. Once a request is waiting on SQLite, the worker
-    # cannot race it to begin the next batch. Reads never pass through this gate.
-    gate = conn.info.get("admission")
     while True:
-        if gate and not gate.acquire(timeout=60):
-            if wait:
-                continue
-            raise HTTPException(503, "数据写入繁忙，请稍后重试")
         try:
             conn.exec_driver_sql("BEGIN IMMEDIATE")
             return
         except OperationalError as exc:
             if getattr(exc.orig, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
                 raise
-            # Retry only before business statements have executed.
+            # External SQLite writers do not pass through the in-process queue.
             if not wait:
                 raise HTTPException(503, "数据写入繁忙，请稍后重试") from exc
-        finally:
-            if gate:
-                gate.release()
 
 
 @contextmanager
 def unit(conn, write=False, *, wait_for_writer=False):
-    with conn.begin():
+    gate = conn.info.get("admission") if write else None
+    turn = gate.turn(None if wait_for_writer else 60) if gate else nullcontext()
+    with turn, conn.begin():
         if write:
             begin_write(conn, wait_for_writer)
         else:
@@ -116,8 +144,13 @@ def unit(conn, write=False, *, wait_for_writer=False):
         db = Store(conn)
         yield db
     if db.audit_pending:
+        db.committed_at = perf_counter()
         try:
-            db.ledger.sync(conn)
+            # Let a short burst share one durable archive commit. Never wait
+            # indefinitely for a quiet queue or block the next main writer.
+            if gate:
+                gate.idle.wait(timeout=0.025)
+            db.ledger.sync(conn, db.audit_pending)
         finally:
             # sync reads a fresh snapshot after the business transaction commits.
             conn.rollback()
@@ -129,8 +162,15 @@ class Store:
         self.actor = None
         self.role = None
         self.ledger = conn.info.get("ledger")
-        self.audit_pending = False
+        self.audit_pending = 0
+        self.committed_at = None
         self.staged = False
+        self._gate = conn.info.get("admission")
+
+    def yield_to_writers(self):
+        # Only TEMP-table computation may yield, never a main write transaction.
+        if self.staged and self._gate and not self._gate.idle.is_set():
+            self._gate.idle.wait(timeout=0.012)
 
     def rows(self, sql, *args):
         return [dict(r) for r in self.run(sql, args).mappings()]

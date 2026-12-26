@@ -12,7 +12,9 @@ import {
   stamp,
   failure,
   type Case,
+  type Timeline,
 } from "./api";
+import HistoryWindow from "./HistoryWindow.vue";
 import CaseMembers from "./CaseMembers.vue";
 import CasePicker from "./CasePicker.vue";
 import Evidence from "./Evidence.vue";
@@ -41,15 +43,19 @@ function clear() {
 }
 watch(
   selected,
-  async (id) => {
+  async (id, _, cleanup) => {
+    let active = true;
+    cleanup(() => {
+      active = false;
+    });
     item.value = undefined;
     clear();
     if (!id) return;
     try {
       const result = await api<Case>("cases/" + id);
-      if (selected.value === id) item.value = result;
+      if (active && selected.value === id) item.value = result;
     } catch (e) {
-      failure(e);
+      if (active) failure(e);
     }
   },
   { immediate: true },
@@ -57,8 +63,10 @@ watch(
 function goTo(page: number) {
   perform(async () => {
     const id = selected.value;
-    const result = await api<Case>("cases/" + id + "?page=" + page);
-    if (id === selected.value) item.value = result;
+    const target = item.value;
+    const result = await api<Timeline>(`cases/${id}/timeline?page=${page}`);
+    if (target && item.value === target && id === selected.value)
+      Object.assign(target, result);
   });
 }
 function save(move: boolean) {
@@ -108,21 +116,25 @@ function save(move: boolean) {
     </h2>
     <CaseMembers v-if="isAdmin" :key="item.id" :cid="item.id" />
     <p v-else-if="!item.can_edit" class="chip off">此案件仅可查阅和导出</p>
-    <div class="row">
-      <span v-for="a in item.alerts" :class="{ warn: !a.current }"
-        >{{ a.rule }} #{{ a.id }}
-        {{ a.current ? "" : "重算前快照，请核对" }}</span
-      >
-    </div>
+    <HistoryWindow
+      :cid="item.id"
+      title="关联告警"
+      section="alerts"
+      :initial="item.alerts"
+      :total="item.alert_count"
+      v-slot="{ rows }"
+    >
+      <div class="row">
+        <span v-for="a in rows" :key="a.id" :class="{ warn: !a.current }">
+          {{ a.rule }} #{{ a.id }} {{ a.current ? "" : "重算前快照，请核对" }}
+        </span>
+      </div>
+    </HistoryWindow>
     <div class="columns">
       <Evidence
         :key="item.id + '-' + item.event_page"
         :timeline="item"
-        :force-utc="
-          item.alerts.some((a) => a.rule === 'R05') ||
-          (item.alerts.some((a) => a.rule === 'R04') &&
-            item.alerts.some((a) => a.rule !== 'R04'))
-        "
+        :force-utc="!!item.force_utc"
         @page="goTo"
         @select="event = $event"
       />
@@ -219,17 +231,25 @@ function save(move: boolean) {
         </form>
       </div>
     </div>
-    <h2>调查历史</h2>
-    <div v-for="r in [...item.entries].reverse()" :key="r.id" class="sub">
-      <small
-        >{{ stamp(r.recorded_at) }} UTC · {{ r.author }} · {{ r.kind }}
-        {{ r.event_id ? "· #" + r.source_event_id : "" }}</small
-      >
-      <div>{{ r.content }}</div>
-      <p v-if="r.task">
-        {{ r.task.target }} · {{ r.task.owner }} · {{ r.task.approval }}
-        {{ r.task.executed_at }} {{ r.task.result }} {{ r.task.verification }}
-      </p>
-    </div>
+    <HistoryWindow
+      :cid="item.id"
+      title="调查历史"
+      section="entries"
+      :initial="item.entries"
+      :total="item.entry_count"
+      v-slot="{ rows }"
+    >
+      <div v-for="r in rows" :key="r.id" class="sub">
+        <small
+          >{{ stamp(r.recorded_at) }} UTC · {{ r.author }} · {{ r.kind }}
+          {{ r.event_id ? "· #" + r.source_event_id : "" }}</small
+        >
+        <div>{{ r.content }}</div>
+        <p v-if="r.task">
+          {{ r.task.target }} · {{ r.task.owner }} · {{ r.task.approval }}
+          {{ r.task.executed_at }} {{ r.task.result }} {{ r.task.verification }}
+        </p>
+      </div>
+    </HistoryWindow>
   </section>
 </template>

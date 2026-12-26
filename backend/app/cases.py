@@ -1,7 +1,7 @@
 import json
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from .case_access import alert, get_case, scope
@@ -121,30 +121,74 @@ def cases(db: DB):
 
 @router.get("/cases/{cid}")
 def detail(cid: int, db: DB, page: Page = 1, size: Size = 50):
-    return dict(**case_info(db, cid), **timeline(db, cid=cid, page=page, size=size))
+    case = get_case(db, cid)
+    return dict(
+        **case,
+        next=FLOW[case["status"]],
+        **history_counts(db, cid),
+        alerts=history_page(db, cid, "alerts")["items"],
+        entries=history_page(db, cid, "entries")["items"],
+        **timeline(db, cid=cid, page=page, size=size),
+    )
+
+
+@router.get("/cases/{cid}/timeline")
+def timeline_page(cid: int, db: DB, page: Page = 1, size: Size = 50):
+    get_case(db, cid)
+    return timeline(db, cid=cid, page=page, size=size)
+
+
+HISTORY_SIZE = 25
+Cursor = Annotated[int | None, Query(ge=1, le=9223372036854775807)]
+Section = Literal["alerts", "entries"]
+
+
+def history_rows(db, cid, section, *, before=None, limit=None):
+    if section == "alerts":
+        key = "ca.alert_id"
+        query = f"""SELECT a.* FROM case_alerts ca CROSS JOIN {alert_table(db)} a
+            ON a.id=ca.alert_id WHERE ca.case_id=?"""
+    else:
+        key = "ce.id"
+        query = """SELECT ce.*,e.source_event_id FROM case_entries ce
+            LEFT JOIN events e ON ce.event_id=e.id WHERE ce.case_id=?"""
+    params = [cid]
+    if before is not None:
+        query += f" AND {key}<?"
+        params.append(before)
+    query += f" ORDER BY {key}"
+    if limit is not None:
+        query += " DESC LIMIT ?"
+        params.append(limit)
+    for row in db.run(query, tuple(params)).mappings():
+        item = dict(row)
+        if section == "entries" and item["task"]:
+            item["task"] = json.loads(item["task"])
+        yield item
 
 
 def case_alerts(db, cid):
-    rows = db.run(
-        f"""SELECT a.* FROM case_alerts ca CROSS JOIN {alert_table(db)} a
-         ON a.id=ca.alert_id WHERE ca.case_id=? ORDER BY ca.alert_id""",
-        (cid,),
-    )
-    for row in rows.mappings():
-        yield dict(row)
+    return history_rows(db, cid, "alerts")
 
 
 def case_entries(db, cid):
-    rows = db.run(
-        """SELECT ce.*,e.source_event_id FROM case_entries ce
-        LEFT JOIN events e ON ce.event_id=e.id WHERE ce.case_id=? ORDER BY ce.id""",
-        (cid,),
-    )
-    for row in rows.mappings():
-        entry = dict(row)
-        if entry["task"]:
-            entry["task"] = json.loads(entry["task"])
-        yield entry
+    return history_rows(db, cid, "entries")
+
+
+def history_page(db, cid, section, before=None, size=HISTORY_SIZE):
+    rows = list(history_rows(db, cid, section, before=before, limit=size + 1))
+    more = len(rows) > size
+    # Preserve the original ascending order within a window. Never use OFFSET.
+    items = rows[:size][::-1]
+    return {"items": items, "next_before": items[0]["id"] if more else None}
+
+
+@router.get("/cases/{cid}/history/{section}")
+def history(
+    cid: int, section: Section, db: DB, before: Cursor = None, size: Size = HISTORY_SIZE
+):
+    get_case(db, cid)
+    return history_page(db, cid, section, before, size)
 
 
 def history_counts(db, cid):
@@ -259,14 +303,22 @@ def transition(cid: int, body: Transition, db: DB, page: Page = 1, size: Size = 
     old = get_case(db, cid, edit=True)["status"]
     require(body.status in FLOW[old], "状态转换无效")
     if body.status == "已关闭":
-        history = db.rows("SELECT * FROM case_entries WHERE case_id=? ORDER BY id", cid)
-        require(any(r["event_id"] is not None for r in history), "缺少证据引用")
-        last_link = max(r["id"] for r in history if r["kind"] == "关联")
-        require(
-            any(r["kind"] == "结论" and r["id"] > last_link for r in history),
-            "需对当前证据填写结论",
+        cited = db.run(
+            "SELECT 1 FROM case_entries WHERE case_id=? AND event_id IS NOT NULL LIMIT 1",
+            (cid,),
+        ).first()
+        require(cited, "缺少证据引用")
+        concluded = db.run(
+            """SELECT 1 FROM case_entries WHERE case_id=? AND kind='结论' AND id>(
+                SELECT max(id) FROM case_entries WHERE case_id=? AND kind='关联') LIMIT 1""",
+            (cid, cid),
+        ).first()
+        require(concluded, "需对当前证据填写结论")
+        last = db.one(
+            "SELECT kind FROM case_entries WHERE case_id=? ORDER BY id DESC LIMIT 1",
+            cid,
         )
-        require(history[-1]["kind"] == "复核", "请先对本轮最新记录进行复核")
+        require(last["kind"] == "复核", "请先对本轮最新记录进行复核")
     db.target = f"/api/cases/{cid} · {old} → {body.status}"
     db.run("UPDATE cases SET status=? WHERE id=?", (body.status, cid))
     log(

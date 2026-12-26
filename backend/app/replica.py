@@ -13,6 +13,8 @@ from .ledger import GENESIS, IntegrityError, encoded
 
 LIMIT = 1000
 INTERVAL = 300
+RETRY = 5
+VOLUME = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
 NAME = re.compile(r"([0-9]{20})-([0-9]{20})\.jsonl")
 
 
@@ -83,12 +85,28 @@ def verified_segments(ledger, directory, count, head):
         raise IntegrityError("归档短于可信校验点")
 
 
-def copy_segments(ledger, archive, directory, count, previous, end):
+def check_mount(directory, volume_id=None):
+    marker = directory / ".seclog-archive"
+    if not directory.is_absolute() or not marker.is_file():
+        raise OSError("Archive share unavailable")
+    if marker.is_symlink() or directory.is_symlink():
+        raise IntegrityError("挂载标记或归档目录不能为符号链接")
+    if volume_id is not None:
+        with marker.open("rb") as f:
+            identity = f.read(67)
+        if not VOLUME.fullmatch(volume_id) or identity not in (
+            volume_id.encode(),
+            (volume_id + "\n").encode(),
+            (volume_id + "\r\n").encode(),
+        ):
+            raise IntegrityError("异机卷标识不匹配，请核对挂载和配置")
+
+
+def copy_segments(ledger, archive, directory, count, previous, end, volume_id=None):
     while count < end:
         first, last = count + 1, min(end, count + LIMIT)
         data, previous = segment(ledger, archive, first, last, previous)
-        if not (directory / ".seclog-archive").is_file():
-            raise OSError("Archive share unavailable")
+        check_mount(directory, volume_id)
         path = directory / f"{first:020}-{last:020}.jsonl"
         # Never replace an interrupted or conflicting segment on immutable media.
         with path.open("xb") as f:
@@ -110,15 +128,22 @@ def confirm(archive, count):
 CREATE_HEAD = "CREATE TABLE IF NOT EXISTS replica_head(slot INTEGER PRIMARY KEY,confirmed INTEGER NOT NULL)"
 
 
-def replicate(ledger, directory):
+def confirmed_count(archive):
+    if not archive.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='replica_head'"
+    ).fetchone():
+        return 0
+    return archive.execute(
+        "SELECT coalesce(max(confirmed),0) FROM replica_head"
+    ).fetchone()[0]
+
+
+def replicate(ledger, directory, volume_id=None):
     """One database per share. Refuse a missing mount, diverging copies or truncation."""
-    if not directory.is_absolute() or not (directory / ".seclog-archive").is_file():
-        raise OSError("Archive share unavailable")
+    check_mount(directory, volume_id)
     with closing(ledger.open_archive()) as archive:
         archive.execute(CREATE_HEAD)
-        confirmed = archive.execute(
-            "SELECT coalesce(max(confirmed),0) FROM replica_head"
-        ).fetchone()[0]
+        confirmed = confirmed_count(archive)
         end = archive.execute("SELECT coalesce(max(id),0) FROM records").fetchone()[0]
         count, previous = 0, GENESIS
         for path, first, last in segments(directory):
@@ -129,7 +154,10 @@ def replicate(ledger, directory):
             count = last
         if count < confirmed:
             raise IntegrityError("已确认的异机归档被截断")
-        count = copy_segments(ledger, archive, directory, count, previous, end)
+        count = copy_segments(
+            ledger, archive, directory, count, previous, end, volume_id
+        )
+        check_mount(directory, volume_id)
         if count > confirmed:
             with archive:
                 confirm(archive, count)
@@ -137,13 +165,22 @@ def replicate(ledger, directory):
 
 
 class Replica:
-    def __init__(self, ledger, directory):
+    def __init__(self, ledger, directory, volume_id=None):
+        self.volume_id = volume_id
         self.ledger = ledger
         self.directory = Path(directory) if directory else None
+        count = 0
+        if directory:
+            with closing(ledger.open_archive(read_only=True)) as archive:
+                count = confirmed_count(archive)
         self.status = {
             "enabled": bool(directory),
+            "pinned": volume_id is not None,
+            "failures": 0,
+            "retry_seconds": None,
+            "blocked": False,
             "running": False,
-            "count": 0,
+            "count": count,
             "checked": None,
             "error": None,
         }
@@ -161,27 +198,47 @@ class Replica:
         if self.thread.is_alive():
             self.thread.join(timeout=2)
 
+    def synchronize(self):
+        self.status = {**self.status, "running": True, "retry_seconds": None}
+        try:
+            count = replicate(self.ledger, self.directory, self.volume_id)
+        except Exception as exc:
+            logging.getLogger(__name__).error(
+                "异机审计归档失败 (%s)", type(exc).__name__
+            )
+            failures = self.status["failures"] + 1
+            # Only retry transient I/O failures. Preserve conflicting media
+            # for inspection and require an explicit wake after correction.
+            blocked = not isinstance(exc, OSError)
+            delay = (
+                None if blocked else min(INTERVAL, RETRY * 2 ** min(failures - 1, 6))
+            )
+            self.status = {
+                **self.status,
+                "running": False,
+                "blocked": blocked,
+                "failures": failures,
+                "retry_seconds": delay,
+                "error": str(exc)
+                if isinstance(exc, IntegrityError)
+                else "归档不可用，请检查挂载、权限和本地归档",
+            }
+            return delay
+        self.status = {
+            **self.status,
+            "running": False,
+            "count": count,
+            "checked": now(),
+            "error": None,
+            "failures": 0,
+            "blocked": False,
+        }
+        return INTERVAL
+
     def run(self):
-        while not self.stop.is_set():
+        while True:
             self.wake.clear()
-            self.status = {**self.status, "running": True}
-            try:
-                count = replicate(self.ledger, self.directory)
-                self.status = {
-                    **self.status,
-                    "running": False,
-                    "count": count,
-                    "checked": now(),
-                    "error": None,
-                }
-            except Exception as exc:
-                logging.getLogger(__name__).error(
-                    "异机审计归档失败 (%s)", type(exc).__name__
-                )
-                message = (
-                    str(exc)
-                    if isinstance(exc, IntegrityError)
-                    else "归档不可用，请检查挂载、权限和本地归档"
-                )
-                self.status = {**self.status, "running": False, "error": message}
-            self.wake.wait(INTERVAL)
+            if self.stop.is_set():
+                return
+            delay = self.synchronize()
+            self.wake.wait(delay)

@@ -1,4 +1,5 @@
 from collections import defaultdict
+from itertools import chain
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Query, Request
@@ -7,6 +8,7 @@ from .access import audit, identity
 from .correlation import enrich
 from .db import Store, transaction
 from .peers import attach_peers
+from .snapshots import blocks
 
 
 def session(request: Request):
@@ -36,6 +38,11 @@ Size = Annotated[int, Query(ge=1, le=200)]
 
 def rebuild_timeline(db, cid):
     """Only linking alerts changes case membership. Publish positions atomically."""
+    db.run(
+        """UPDATE cases SET force_utc=coalesce((SELECT utc FROM case_clock
+        WHERE case_id=?),0) WHERE id=?""",
+        (cid, cid),
+    )
     db.run("DELETE FROM case_timeline WHERE case_id=?", (cid,))
     db.run(
         """INSERT INTO case_timeline
@@ -105,17 +112,37 @@ def hydrate(db, rows, aid, cid):
         refs[row["event_id"]].append(row)
     for row in rows:
         row["refs"] = refs[row["id"]]
-    condition = (
-        "alert_id=?"
-        if aid is not None
-        else "alert_id IN (SELECT alert_id FROM case_alerts WHERE case_id=?)"
-    )
-    snapshots = db.rows(
-        f"""SELECT alert_id,event_id,correlation,peers FROM alert_events
-        WHERE {condition} AND event_id IN ({marks}) AND (correlation IS NOT NULL OR peers IS NOT NULL)
-        ORDER BY alert_id""",
-        aid if aid is not None else cid,
-        *ids,
-    )
+    if aid is not None:
+        snapshots = db.rows(
+            f"""SELECT alert_id,event_id,correlation,peers FROM alert_events
+            WHERE alert_id=? AND event_id IN ({marks})
+            AND (correlation IS NOT NULL OR peers IS NOT NULL) ORDER BY alert_id""",
+            aid,
+            *ids,
+        )
+    else:
+        snapshots = case_snapshots(db, cid, rows)
     attach_peers(db, rows, snapshots)
     enrich(db, rows, snapshots)
+
+
+def case_snapshots(db, cid, rows):
+    # Use only pairs on this timeline page, independently verifying membership.
+    pairs = (
+        (int(alert), row["id"]) for row in rows for alert in row["alert_ids"].split(",")
+    )
+    snapshots = []
+    for group in blocks(pairs, 400):
+        values = ",".join("(?,?)" for _ in group)
+        snapshots.extend(
+            db.rows(
+                f"""WITH visible(aid,eid) AS (VALUES {values})
+            SELECT ae.alert_id,ae.event_id,ae.correlation,ae.peers FROM visible v
+            CROSS JOIN case_alerts ca ON ca.case_id=? AND ca.alert_id=v.aid
+            CROSS JOIN alert_events ae ON ae.alert_id=v.aid AND ae.event_id=v.eid
+            WHERE ae.correlation IS NOT NULL OR ae.peers IS NOT NULL""",
+                *chain.from_iterable(group),
+                cid,
+            )
+        )
+    return sorted(snapshots, key=lambda row: row["alert_id"])

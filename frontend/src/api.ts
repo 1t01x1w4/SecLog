@@ -131,7 +131,10 @@ export type Case = Timeline & {
   source: string;
   status: string;
   next: string[];
-  alerts: Alert[];
+  force_utc: number;
+  alert_count: number;
+  entry_count: number;
+  alerts: Pick<Alert, "id" | "current" | "rule">[];
   entries: {
     id: number;
     kind: string;

@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 from contextlib import closing
 from itertools import zip_longest
+from threading import Lock
 
 from fastapi import HTTPException
 
@@ -29,6 +30,8 @@ class Ledger:
         self.folder = root / "audit-ledger"
         self.archive = self.folder / "archive.db"
         self.secret = self.folder / "key"
+        self._sync_lock = Lock()
+        self._synced = 0
 
     def load_key(self):
         self.key = self.secret.read_bytes()
@@ -95,7 +98,7 @@ class Ledger:
             f"INSERT INTO audit_log({FIELDS},tag) VALUES(?,?,?,?,?,?,?)",
             (*row, self.tag(previous, row)),
         )
-        db.audit_pending = True
+        db.audit_pending = row[0]
 
     def anchor(self, run, archive):
         end = archive.execute(
@@ -144,8 +147,14 @@ class Ledger:
                 previous = row[-1]
             return {"valid": True, "count": count, "head": previous}
 
-    def sync(self, conn):
-        # Serialize archive writers before taking a fresh snapshot of committed rows.
+    def sync(self, conn, through):
+        # A concurrent flush may already have included this commit. Advance
+        # the watermark only after the archive transaction committed successfully.
+        with self._sync_lock:
+            if through > self._synced:
+                self._flush(conn)
+
+    def _flush(self, conn):
         try:
             with closing(self.open_archive()) as archive, archive:
                 archive.execute("BEGIN IMMEDIATE")
@@ -160,6 +169,7 @@ class Ledger:
                         self.validate(row, n, previous),
                     )
                     previous = row[-1]
+            self._synced = n
         except Exception:
             # Business data is already committed. Startup verifies and catches up.
             logging.getLogger(__name__).exception("审计归档未同步，请立即校验")

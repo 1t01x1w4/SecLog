@@ -9,6 +9,7 @@ from .db import PUBLICATION_WAL_PAGES, unit
 
 BATCH = 3000
 CHECKPOINT_THRESHOLD = 10_000
+CHECKPOINT_LAG = 3
 TABLES = ("projections", "retired", "revived", "new_alerts", "new_refs")
 ALERT_FIELDS = "source,rule,version,group_key,start_at,end_at,trigger_id,triggered_at,severity,fingerprint,snapshot"
 
@@ -139,19 +140,30 @@ def write_chunks(conn, base):
     try:
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="wal") as pool:
             pending = None
+            lag = 0
 
             def schedule():
-                nonlocal pending
-                # Coalesce commits while a checkpoint is in flight. Never queue a backlog.
+                nonlocal pending, lag
+                # Allow a queued interactive burst to drain before starting
+                # another disk-intensive checkpoint or claiming the next turn.
+                gate = conn.info["admission"]
+                if not gate.idle.is_set():
+                    gate.idle.wait(timeout=0.025)
+                # Apply backpressure outside the writer turn. Keep the last
+                # few batches from creating a large backlog of dirty WAL pages.
                 if pending:
-                    if not pending.done():
+                    lag += 1
+                    if not pending.done() and lag < CHECKPOINT_LAG:
                         return
                     pending.result()
                 pending = pool.submit(checkpoint, conn.engine)
+                lag = 0
 
             write_batches(conn, base, schedule)
             if pending:
                 pending.result()
+                if lag:
+                    checkpoint(conn.engine)
     finally:
         active.clear()
 

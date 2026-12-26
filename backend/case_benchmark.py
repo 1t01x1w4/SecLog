@@ -12,7 +12,7 @@ from zipfile import ZipFile
 from app.batches import analyze, import_file
 from app.book import DIRECTORY_SIZE, PAGE_SIZE
 from app.case_access import get_case
-from app.cases import Create, case_info, create, detail
+from app.cases import HISTORY_SIZE, Create, case_info, create, detail, history
 from app.db import database, transaction
 from app.evidence import rebuild_timeline
 from app.ingest import HEADER
@@ -138,6 +138,29 @@ def measure_bundle(db, n, history):
     }
 
 
+def measure_history(engine, total):
+    start = perf_counter()
+    with transaction(engine) as db:
+        case = detail(1, db)
+    times = {"first_ms": round((perf_counter() - start) * 1000, 2)}
+    assert case["entry_count"] == case["alert_count"] == total
+    assert len(case["entries"]) == len(case["alerts"]) == HISTORY_SIZE
+    for section in ("entries", "alerts"):
+        times[section] = {}
+        for name, before in (("middle", total // 2), ("oldest", HISTORY_SIZE + 1)):
+            start = perf_counter()
+            with transaction(engine) as db:
+                page = history(1, section, db, before)
+            times[section][name + "_ms"] = round((perf_counter() - start) * 1000, 2)
+            assert [row["id"] for row in page["items"]] == list(
+                range(before - HISTORY_SIZE, before)
+            )
+            assert page["next_before"] == (
+                before - HISTORY_SIZE if name == "middle" else None
+            )
+    return times
+
+
 def run(root, n, engine, *, paged=False, history=0):
     path = root / "case.csv"
     sample_file(path, n)
@@ -173,9 +196,11 @@ def run(root, n, engine, *, paged=False, history=0):
         assert [e["source_event_id"] for e in case["events"]] == [
             f"E{i:07}" for i in range(first, min(first + 50, n))
         ]
+    workbench = None
     if history:
         with transaction(engine, True) as db:
             seed_history(db, history)
+        workbench = measure_history(engine, history + 1)
     with transaction(engine) as db:
         if paged:
             exports = {"bundle": measure_bundle(db, n, history)}
@@ -187,6 +212,7 @@ def run(root, n, engine, *, paged=False, history=0):
     return {
         "size": n,
         "extra_history": history,
+        "workbench": workbench,
         "import_s": imported - start,
         "analysis_s": analyzed - imported,
         "create_s": created - analyzed,
