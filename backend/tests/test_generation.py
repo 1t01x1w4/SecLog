@@ -142,13 +142,54 @@ def test_checkpoint_during_publication(client, monkeypatch, fail):
     monkeypatch.setattr(generations, "CHECKPOINT_THRESHOLD", 1)
     monkeypatch.setattr(generations, "checkpoint", check)
     job = wait(client, submit(client))
-    # Only the detached publisher keeps the automatic fallback.
+    # Foreground requests must not run checkpoints on commit.
     assert seen and set(seen) == {0}
     assert job["state"] == ("failed" if fail else "done")
     assert (events(client) == before) == fail
     with engine.connect() as conn:
         assert not conn.info["checkpointing"].is_set()
         assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar() == original
+
+
+def test_checkpoint_never_holds_the_writer_turn(client, monkeypatch):
+    prepare(client)
+    started = Event()
+    resume = Event()
+    original = generations.checkpoint
+
+    def pause(engine):
+        started.set()
+        assert resume.wait(timeout=8)
+        original(engine)
+
+    monkeypatch.setattr(generations, "CHECKPOINT_THRESHOLD", 1)
+    monkeypatch.setattr(generations, "checkpoint", pause)
+    job = submit(client)
+    try:
+        assert started.wait(timeout=5)
+        with client.app.state.engine.connect() as conn:
+            assert conn.info["admission"].idle.is_set()
+            assert not conn.info["admission"].active_requests
+        client.post(
+            "/api/cases/1/entries",
+            json={
+                "author": "test",
+                "kind": "笔记",
+                "content": "checkpoint",
+            },
+        ).raise_for_status()
+        assert client.get("/api/cases/1").json()["alerts"][0]["current"] == 1
+    finally:
+        resume.set()
+    assert wait(client, job)["state"] == "done"
+    assert client.get("/api/cases/1").json()["entries"][-1]["content"] == "checkpoint"
+
+
+def test_commit_cost_limits_batch_growth():
+    assert generations.next_limit(3000, 9000, 0.050) == 1500
+    assert generations.next_limit(1000, 9000, 0.050) == 1000
+    assert generations.next_limit(3000, 9000, 0.020) == 3000
+    assert generations.next_limit(8000, 9000, 0.003) == 9000
 
 
 @pytest.mark.parametrize("published", [False, True])

@@ -16,8 +16,6 @@ from sqlalchemy.exc import OperationalError
 
 from .ledger import Ledger
 
-PUBLICATION_WAL_PAGES = 8192
-
 
 def now():
     return datetime.now(UTC).isoformat(timespec="seconds")
@@ -56,7 +54,7 @@ def database(root):
                 record.info["checkpoint_pages"] = conn.execute(
                     "PRAGMA wal_autocheckpoint"
                 ).fetchone()[0]
-                # The detached publisher retains its own automatic fallback.
+                # The publication helper owns checkpoints during this interval.
                 conn.execute("PRAGMA wal_autocheckpoint=0")
         elif "checkpoint_pages" in record.info:
             pages = record.info.pop("checkpoint_pages")
@@ -82,11 +80,11 @@ def database(root):
 
 @contextmanager
 def transaction(engine, write=False, *, wait_for_writer=False):
-    with (
-        engine.connect() as conn,
-        unit(conn, write, wait_for_writer=wait_for_writer) as db,
-    ):
-        yield db
+    with engine.connect() as conn:
+        gate = conn.info.get("admission") if write and not wait_for_writer else None
+        activity = gate.foreground() if gate else nullcontext()
+        with activity, unit(conn, write, wait_for_writer=wait_for_writer) as db:
+            yield db
 
 
 class WriterQueue:
@@ -97,6 +95,24 @@ class WriterQueue:
         self.queue = deque()
         self.idle = Event()
         self.idle.set()
+        self.active_requests = 0
+        self.quiet = Event()
+        self.quiet.set()
+
+    @contextmanager
+    def foreground(self):
+        # A request still needs disk time after releasing its FIFO ticket.
+        # Only background work waits for this signal, never another request.
+        with self.lock:
+            self.active_requests += 1
+            self.quiet.clear()
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.active_requests -= 1
+                if not self.active_requests:
+                    self.quiet.set()
 
     @contextmanager
     def turn(self, timeout=60):

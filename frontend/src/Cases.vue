@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { nextTick, ref, watch } from "vue";
 import {
   api,
   busy,
@@ -14,7 +14,8 @@ import {
   type Case,
   type Timeline,
 } from "./api";
-import HistoryWindow from "./HistoryWindow.vue";
+import CaseAlerts from "./CaseAlerts.vue";
+import InvestigationHistory from "./InvestigationHistory.vue";
 import CaseMembers from "./CaseMembers.vue";
 import CasePicker from "./CasePicker.vue";
 import Evidence from "./Evidence.vue";
@@ -49,6 +50,7 @@ watch(
       active = false;
     });
     item.value = undefined;
+    event.value = 0;
     clear();
     if (!id) return;
     try {
@@ -67,6 +69,21 @@ function goTo(page: number) {
     const result = await api<Timeline>(`cases/${id}/timeline?page=${page}`);
     if (target && item.value === target && id === selected.value)
       Object.assign(target, result);
+  });
+}
+const evidence = ref<InstanceType<typeof Evidence>>();
+function openCitation(entryId: number) {
+  perform(async () => {
+    const target = item.value;
+    if (!target) return;
+    const { focus_id, ...result } = await api<Timeline & { focus_id: number }>(
+      `cases/${target.id}/entries/${entryId}/timeline`,
+    );
+    if (target !== item.value || target.id !== selected.value) return;
+    event.value = focus_id;
+    Object.assign(target, result);
+    await nextTick();
+    evidence.value?.focusSelected();
   });
 }
 function save(move: boolean) {
@@ -116,22 +133,11 @@ function save(move: boolean) {
     </h2>
     <CaseMembers v-if="isAdmin" :key="item.id" :cid="item.id" />
     <p v-else-if="!item.can_edit" class="chip off">此案件仅可查阅和导出</p>
-    <HistoryWindow
-      :cid="item.id"
-      title="关联告警"
-      section="alerts"
-      :initial="item.alerts"
-      :total="item.alert_count"
-      v-slot="{ rows }"
-    >
-      <div class="row">
-        <span v-for="a in rows" :key="a.id" :class="{ warn: !a.current }">
-          {{ a.rule }} #{{ a.id }} {{ a.current ? "" : "重算前快照，请核对" }}
-        </span>
-      </div>
-    </HistoryWindow>
+    <CaseAlerts :item="item" />
     <div class="columns">
       <Evidence
+        ref="evidence"
+        :focus-id="event"
         :key="item.id + '-' + item.event_page"
         :timeline="item"
         :force-utc="!!item.force_utc"
@@ -231,25 +237,6 @@ function save(move: boolean) {
         </form>
       </div>
     </div>
-    <HistoryWindow
-      :cid="item.id"
-      title="调查历史"
-      section="entries"
-      :initial="item.entries"
-      :total="item.entry_count"
-      v-slot="{ rows }"
-    >
-      <div v-for="r in rows" :key="r.id" class="sub">
-        <small
-          >{{ stamp(r.recorded_at) }} UTC · {{ r.author }} · {{ r.kind }}
-          {{ r.event_id ? "· #" + r.source_event_id : "" }}</small
-        >
-        <div>{{ r.content }}</div>
-        <p v-if="r.task">
-          {{ r.task.target }} · {{ r.task.owner }} · {{ r.task.approval }}
-          {{ r.task.executed_at }} {{ r.task.result }} {{ r.task.verification }}
-        </p>
-      </div>
-    </HistoryWindow>
+    <InvestigationHistory :key="item.id" :item="item" @cite="openCitation" />
   </section>
 </template>

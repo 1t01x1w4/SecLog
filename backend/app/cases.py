@@ -1,4 +1,3 @@
-import json
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
@@ -8,6 +7,7 @@ from .case_access import alert, get_case, scope
 from .db import now
 from .evidence import DB, Page, Size, rebuild_timeline, timeline
 from .generations import alert_table
+from .history import HISTORY_SIZE, Search, decode, search_entries
 
 router = APIRouter()
 Short = Annotated[str, Field(min_length=1, max_length=100)]
@@ -138,8 +138,22 @@ def timeline_page(cid: int, db: DB, page: Page = 1, size: Size = 50):
     return timeline(db, cid=cid, page=page, size=size)
 
 
-HISTORY_SIZE = 25
-Cursor = Annotated[int | None, Query(ge=1, le=9223372036854775807)]
+@router.get("/cases/{cid}/entries/{entry_id}/timeline")
+def cited_timeline(cid: int, entry_id: int, db: DB, size: Size = 50):
+    get_case(db, cid)
+    if not 1 <= entry_id <= 9223372036854775807:
+        raise HTTPException(422, "记录编号无效")
+    row = db.one(
+        """SELECT t.position, t.event_id FROM case_entries ce
+        JOIN case_timeline t ON t.case_id=ce.case_id AND t.event_id=ce.event_id
+        WHERE ce.case_id=? AND ce.id=?""",
+        cid,
+        entry_id,
+    )
+    page = (row["position"] - 1) // size + 1
+    return dict(focus_id=row["event_id"], **timeline(db, cid=cid, page=page, size=size))
+
+
 Section = Literal["alerts", "entries"]
 
 
@@ -161,10 +175,7 @@ def history_rows(db, cid, section, *, before=None, limit=None):
         query += " DESC LIMIT ?"
         params.append(limit)
     for row in db.run(query, tuple(params)).mappings():
-        item = dict(row)
-        if section == "entries" and item["task"]:
-            item["task"] = json.loads(item["task"])
-        yield item
+        yield decode(row) if section == "entries" else dict(row)
 
 
 def case_alerts(db, cid):
@@ -184,11 +195,13 @@ def history_page(db, cid, section, before=None, size=HISTORY_SIZE):
 
 
 @router.get("/cases/{cid}/history/{section}")
-def history(
-    cid: int, section: Section, db: DB, before: Cursor = None, size: Size = HISTORY_SIZE
-):
+def history(cid: int, section: Section, db: DB, query: Annotated[Search, Query()]):
+    if section == "entries":
+        return search_entries(db, cid, query)
     get_case(db, cid)
-    return history_page(db, cid, section, before, size)
+    if query.model_dump(exclude_defaults=True, exclude={"size", "before"}):
+        raise HTTPException(422, "调查筛选条件仅适用于调查历史")
+    return history_page(db, cid, section, query.before, query.size)
 
 
 def history_counts(db, cid):
@@ -261,8 +274,7 @@ def append(cid: int, body: Entry, db: DB, page: Page = 1, size: Size = 50):
     require(case["status"] != "已关闭", "关闭后须先重开")
     if body.event_id is not None:
         db.one(
-            """SELECT 1 FROM case_alerts ca JOIN alert_events ae USING(alert_id)
-        WHERE ca.case_id=? AND ae.event_id=?""",
+            "SELECT 1 FROM case_timeline WHERE case_id=? AND event_id=?",
             cid,
             body.event_id,
         )

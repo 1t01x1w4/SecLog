@@ -12,9 +12,18 @@ from zipfile import ZipFile
 from app.batches import analyze, import_file
 from app.book import DIRECTORY_SIZE, PAGE_SIZE
 from app.case_access import get_case
-from app.cases import HISTORY_SIZE, Create, case_info, create, detail, history
+from app.cases import (
+    HISTORY_SIZE,
+    Create,
+    case_info,
+    cited_timeline,
+    create,
+    detail,
+    history,
+)
 from app.db import database, transaction
 from app.evidence import rebuild_timeline
+from app.history import Search
 from app.ingest import HEADER
 from app.reports import chunks
 from app.streaming import LARGE_RECORDS
@@ -150,7 +159,7 @@ def measure_history(engine, total):
         for name, before in (("middle", total // 2), ("oldest", HISTORY_SIZE + 1)):
             start = perf_counter()
             with transaction(engine) as db:
-                page = history(1, section, db, before)
+                page = history(1, section, db, Search(before=before))
             times[section][name + "_ms"] = round((perf_counter() - start) * 1000, 2)
             assert [row["id"] for row in page["items"]] == list(
                 range(before - HISTORY_SIZE, before)
@@ -158,6 +167,27 @@ def measure_history(engine, total):
             assert page["next_before"] == (
                 before - HISTORY_SIZE if name == "middle" else None
             )
+    for name, query in (
+        (
+            "search",
+            Search(kind="笔记", q=f"Note-{total - 1}", author="Test", cited=True),
+        ),
+        ("locate", Search(locate=total // 2)),
+    ):
+        start = perf_counter()
+        with transaction(engine) as db:
+            page = history(1, "entries", db, query)
+        times[name + "_ms"] = round((perf_counter() - start) * 1000, 2)
+        if name == "search":
+            assert page["total"] == 1 and page["items"][0]["id"] == total
+        else:
+            assert any(item["id"] == total // 2 for item in page["items"])
+    start = perf_counter()
+    with transaction(engine) as db:
+        target = cited_timeline(1, total, db)
+    times["cited_timeline_ms"] = round((perf_counter() - start) * 1000, 2)
+    assert target["focus_id"] == total - 1
+    assert target["focus_id"] in [row["id"] for row in target["events"]]
     return times
 
 

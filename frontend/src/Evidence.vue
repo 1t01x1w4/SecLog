@@ -4,7 +4,11 @@ import { ElPagination } from "element-plus";
 import { associationNames, busy, type Timeline } from "./api";
 import GatewayEvidence from "./GatewayEvidence.vue";
 import PeerEvidence from "./PeerEvidence.vue";
-const props = defineProps<{ timeline: Timeline; forceUtc?: boolean }>();
+const props = defineProps<{
+  timeline: Timeline;
+  forceUtc?: boolean;
+  focusId?: number;
+}>();
 const events = computed(() => props.timeline.events);
 const utc = computed(
   () =>
@@ -18,11 +22,22 @@ const utc = computed(
 const selected = ref(0);
 const current = computed(() => events.value[selected.value]);
 const emit = defineEmits<{ select: [id: number]; page: [page: number] }>();
+const track = ref<HTMLElement>();
+function focusSelected() {
+  const button =
+    track.value?.querySelector<HTMLButtonElement>("button.selected");
+  button?.focus({ preventScroll: true });
+  button?.scrollIntoView({ block: "center" });
+}
+defineExpose({ focusSelected });
 watch(
-  () => events.value,
-  () => {
-    if (selected.value >= events.value.length) selected.value = 0;
+  [events, () => props.focusId],
+  ([items, focus]) => {
+    const index = items.findIndex((item) => item.id === focus);
+    if (index >= 0) selected.value = index;
+    else if (selected.value >= items.length) selected.value = 0;
   },
+  { immediate: true },
 );
 watch(
   current,
@@ -56,7 +71,7 @@ watch(
           @current-change="emit('page', $event)"
         />
       </div>
-      <div class="track">
+      <div ref="track" class="track">
         <button
           v-for="(e, i) in events"
           :key="e.id"

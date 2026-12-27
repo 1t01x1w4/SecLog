@@ -68,6 +68,8 @@ def test_scope_permissions_and_revocation(client):
         "cases/1",
         "cases/1/timeline",
         "cases/1/history/entries",
+        "cases/1/history/entries?locate=1",
+        "cases/1/entries/1/timeline",
         "cases/1/history/alerts",
         "cases/1/report.md",
         "cases/1/report.md?preview=true",

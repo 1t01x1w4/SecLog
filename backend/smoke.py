@@ -301,6 +301,7 @@ def exercise_pages(page, url, output):
     )
     assert created.ok
     cid = created.json()["id"]
+    first_note = created.json()["entries"][-1]["id"] + 1
     for i in range(52):
         assert page.request.post(
             f"{api}cases/{cid}/entries",
@@ -327,6 +328,26 @@ def exercise_pages(page, url, output):
     expect(history).to_contain_text("第 2 / 3 页")
     expect(page.get_by_label("调查内容")).to_have_value("末页核对")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    search = page.get_by_role("form", name="筛选调查历史")
+    search.get_by_label("关键词").fill("分页记录-0")
+    search.get_by_label("历史类型").select_option(label="笔记")
+    search.get_by_role("button", name="筛选记录").click()
+    expect(search.get_by_role("status")).to_contain_text("匹配 10 条")
+    expect(page.locator(".history article")).to_have_count(10)
+    search.get_by_label("关键词").fill("分页记录")
+    search.get_by_label("记录编号", exact=True).fill(str(first_note))
+    search.get_by_role("button", name="定位记录").click()
+    expect(page.locator(".history article[data-match]")).to_contain_text("分页记录-00")
+    expect(history).to_contain_text("第 3 / 3 页")
+    expect(page.get_by_label("调查内容")).to_have_value("末页核对")
+    search.locator("summary").click()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.set_viewport_size({"width": 1280, "height": 860})
+    page.locator(".history").screenshot(path=output / "history.png")
+    page.set_viewport_size({"width": 390, "height": 844})
+    search.get_by_role("button", name="清空筛选").click()
+    history.get_by_text("更早").click()
+    expect(history).to_contain_text("第 2 / 3 页")
     pager = page.locator(".timeline-pages")
     pager.locator(".btn-next").click()
     expect(buttons.first).to_contain_text("#T050")
@@ -342,6 +363,13 @@ def exercise_pages(page, url, output):
     pager.locator(".btn-prev").click()
     expect(buttons.first).to_contain_text("#T450")
     expect(page.locator("small").filter(has_text="· #T504")).to_be_visible()
+    search.get_by_label("原事件编号", exact=True).fill("T504")
+    search.get_by_role("button", name="筛选记录").click()
+    expect(page.locator(".history article")).to_have_count(1)
+    page.get_by_role("button", name="查看引用事件").click()
+    expect(pager).to_contain_text("第 11 / 11 页")
+    expect(page.locator(".track button.selected")).to_contain_text("#T504")
+    expect(page.get_by_text("原始事件 #T504", exact=True)).to_be_visible()
     page.get_by_role("button", name="预览报告").click()
     expect(page.locator("pre")).to_contain_text("仅预览前 50 条")
     for label, ext in (("Markdown", "md"), ("HTML", "html")):

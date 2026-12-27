@@ -1,15 +1,15 @@
 """Bounded write transactions; readers keep seeing the old generation until commit."""
 
-from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 
 from fastapi import HTTPException
 
-from .db import PUBLICATION_WAL_PAGES, unit
+from .db import unit
 
 BATCH = 3000
 CHECKPOINT_THRESHOLD = 10_000
-CHECKPOINT_LAG = 3
+CHECKPOINT_INTERVAL = 4
+FOREGROUND_GRACE = 0.040
 TABLES = ("projections", "retired", "revived", "new_alerts", "new_refs")
 ALERT_FIELDS = "source,rule,version,group_key,start_at,end_at,trigger_id,triggered_at,severity,fingerprint,snapshot"
 
@@ -135,43 +135,48 @@ def write_chunks(conn, base):
 
     active = conn.info["checkpointing"]
     with conn.begin():
-        conn.exec_driver_sql(f"PRAGMA wal_autocheckpoint={PUBLICATION_WAL_PAGES}")
+        # Automatic checkpoints run inside commit while our FIFO ticket is
+        # still held. Checkpoint explicitly between committed batches.
+        original = conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar()
+        conn.exec_driver_sql("PRAGMA wal_autocheckpoint=0")
     active.set()
     try:
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="wal") as pool:
-            pending = None
-            lag = 0
+        lag = 0
 
-            def schedule():
-                nonlocal pending, lag
-                # Allow a queued interactive burst to drain before starting
-                # another disk-intensive checkpoint or claiming the next turn.
-                gate = conn.info["admission"]
-                if not gate.idle.is_set():
-                    gate.idle.wait(timeout=0.025)
-                # Apply backpressure outside the writer turn. Keep the last
-                # few batches from creating a large backlog of dirty WAL pages.
-                if pending:
-                    lag += 1
-                    if not pending.done() and lag < CHECKPOINT_LAG:
-                        return
-                    pending.result()
-                pending = pool.submit(checkpoint, conn.engine)
+        def schedule():
+            nonlocal lag
+            # Bound foreground preference. Avoid overlapping two bulk disk
+            # operations, and never hold the FIFO ticket across a checkpoint.
+            gate = conn.info["admission"]
+            gate.quiet.wait(timeout=FOREGROUND_GRACE)
+            lag += 1
+            if lag == CHECKPOINT_INTERVAL:
+                checkpoint(conn.engine)
+                gate.quiet.wait(timeout=FOREGROUND_GRACE)
                 lag = 0
 
-            write_batches(conn, base, schedule)
-            if pending:
-                pending.result()
-                if lag:
-                    checkpoint(conn.engine)
+        write_batches(conn, base, schedule)
+        if lag:
+            checkpoint(conn.engine)
     finally:
         active.clear()
+        with conn.begin():
+            conn.exec_driver_sql(f"PRAGMA wal_autocheckpoint={original}")
+
+
+def next_limit(limit, ceiling, elapsed):
+    """Use the complete writer turn, including the SQLite commit, as feedback."""
+    if elapsed > 0.026:
+        return max(min(BATCH, 1000), limit // 2)
+    if elapsed < 0.012:
+        return min(ceiling, limit + max(1, limit // 2))
+    return limit
 
 
 def write_batches(conn, base, after_commit=None):
     for table in TABLES:
-        limit = BATCH
-        ceiling = 4000 if table == "new_alerts" else 12000
+        ceiling = 3000 if table == "new_alerts" else 9000
+        limit = min(BATCH, ceiling)
         lo = 0
         while True:
             # Scan the private table outside the writer lock.
@@ -198,12 +203,7 @@ def write_batches(conn, base, after_commit=None):
                         WHERE rowid>? AND rowid<=?""",
                         (base, lo, hi),
                     )
-                elapsed = perf_counter() - start
-            # Target short SQL bursts without counting queueing or passive checkpoints.
-            if elapsed < 0.010:
-                limit = min(limit * 2, ceiling)
-            elif elapsed > 0.025:
-                limit = max(limit // 2, min(500, BATCH))
+            limit = next_limit(limit, ceiling, perf_counter() - start)
             lo = hi
             if after_commit:
                 after_commit()

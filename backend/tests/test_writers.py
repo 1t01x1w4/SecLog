@@ -83,10 +83,14 @@ def test_slow_archive_does_not_hold_writer_turn(client, monkeypatch):
             assert entered.wait(3)
             other = pool.submit(write, 2)
             assert second.wait(3)
+            with engine.connect() as conn:
+                gate = conn.info["admission"]
+                assert not gate.quiet.is_set()
         finally:
             release.set()
         first.result()
         other.result()
+    assert gate.quiet.is_set() and gate.active_requests == 0
     assert client.get("/api/audit/integrity").json()["count"] == 4
 
 

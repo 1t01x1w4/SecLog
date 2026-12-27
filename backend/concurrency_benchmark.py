@@ -40,6 +40,13 @@ def percentiles(values):
     }
 
 
+STAGES = ("begin", "primary", "archive_and_close", "total")
+
+
+def summarize(samples):
+    return {key: percentiles(row[i] for row in samples) for i, key in enumerate(STAGES)}
+
+
 def probe(engine, writers):
     with transaction(engine, True) as db:
         initial = db.run(
@@ -79,7 +86,7 @@ def probe(engine, writers):
             group = [request.result() for request in burst]
             samples.extend(group)
             if active:
-                publishing.extend(row[3] for row in group)
+                publishing.extend(group)
         elapsed = task.result()
     with transaction(engine) as db:
         row = db.one("SELECT * FROM jobs WHERE id=?", num)
@@ -94,17 +101,21 @@ def probe(engine, writers):
             "SELECT count(*) FROM audit_log WHERE action='并发写入'"
         ).scalar() == initial + len(samples)
 
+    publication = summarize(publishing)
+    slowest = max(publishing, key=lambda row: row[3], default=())
     return {
         "seconds": round(elapsed, 3),
         "mode": result["mode"],
         "scanned": result["scanned"],
         "write_ms": result.get("write_ms", 0),
         "writers": writers,
-        "latency_ms": {
-            key: percentiles(row[i] for row in samples)
-            for i, key in enumerate(("begin", "primary", "archive_and_close", "total"))
+        "latency_ms": summarize(samples),
+        "publication_probes": len(publishing),
+        "publication_ms": publication["total"],
+        "publication_stages_ms": publication,
+        "slowest_publication_ms": {
+            key: round(value, 2) for key, value in zip(STAGES, slowest, strict=False)
         },
-        "publication_ms": percentiles(publishing),
         "probes": len(writes),
         "writes_under_100ms": sum(v < 100 for v in writes),
         "max_read_ms": round(max(reads, default=0), 2),
