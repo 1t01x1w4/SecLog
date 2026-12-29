@@ -12,6 +12,45 @@ from app.db import transaction
 from case_benchmark import seed_history
 
 
+@pytest.mark.parametrize("ext", ["zip", "html", "md"])
+def test_download_releases_snapshot_before_sending_and_closes_spool(
+    client, monkeypatch, ext
+):
+    create_case(client, sample(5))
+    engine = client.app.state.engine
+    prepare = reports.prepare_download
+    files = []
+
+    def observe(file, blocks):
+        stream = prepare(file, blocks)
+        files.append(file)
+
+        def read():
+            assert engine.pool.checkedout() == 0
+            yield from stream
+
+        return read()
+
+    monkeypatch.setattr(reports, "SPOOL_LIMIT", 1)
+    monkeypatch.setattr(reports, "prepare_download", observe)
+    result = client.get(f"/api/cases/1/report.{ext}").raise_for_status()
+    assert result.content and files[0].closed
+
+
+def test_failed_render_closes_spool(client, monkeypatch):
+    create_case(client, sample(5))
+    files = []
+
+    def fail(file, data):
+        files.append(file)
+        raise OSError("temporary disk full")
+
+    monkeypatch.setattr(reports.SpooledTemporaryFile, "write", fail)
+    with pytest.raises(OSError, match="temporary disk full"):
+        client.get("/api/cases/1/report.zip")
+    assert files[0].closed
+
+
 def test_history_pagination_and_links(client, monkeypatch):
     c = client
     create_case(c, sample(501))

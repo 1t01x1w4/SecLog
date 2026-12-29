@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from time import monotonic
+from time import perf_counter
 
 import psutil
 
@@ -22,6 +22,7 @@ from app.jobs import run_job
 from app.operations import Settings, update_rule
 from app.policy import policies
 from benchmark import peak_memory
+from report_probe import report_loop
 from scale import load
 
 
@@ -31,15 +32,22 @@ class Timings:
     def __init__(self):
         self.bins = Counter()
         self.maximum = 0.0
+        self.slow = 0
+        self.stages = {}
 
-    def add(self, elapsed):
+    def add(self, elapsed, stages=None):
         ms = elapsed * 1000
         self.bins[round(ms, 1)] += 1
-        self.maximum = max(self.maximum, ms)
+        self.slow += ms >= 1000
+        if ms > self.maximum:
+            self.maximum = ms
+            self.stages = stages or {}
 
     def result(self):
         count = self.bins.total()
         metrics = {"count": count, "max_ms": round(self.maximum, 2)}
+        if self.stages:
+            metrics.update(at_least_1s=self.slow, slowest_ms=self.stages)
         remaining = count
         for ms, n in sorted(self.bins.items()):
             remaining -= n
@@ -78,7 +86,7 @@ def publish(engine, size, *, initial=False):
         assert result["counts"]["R02"] == size // 10
         assert result["added"] == size // 10
         assert not db.run("SELECT 1 FROM publication").first()
-    return job
+    return job, result.get("max_batch_ms", {})
 
 
 def prepare(root, engine, size):
@@ -110,9 +118,10 @@ def client_loop(engine, writer, stop):
     seq = 0
     try:
         while not stop.is_set():
-            start = monotonic()
+            start = perf_counter()
             with transaction(engine, writer is not None) as db:
                 db.actor, db.role = "bench", "admin"
+                entered = perf_counter()
                 active = building(db)
                 if writer is None:
                     page = history(1, "entries", db, Search(size=10))
@@ -128,10 +137,17 @@ def client_loop(engine, writer, stop):
                     )
                     assert case["entries"][-1]["content"] == token
                     audit(db, "bench", "append", token)
-            elapsed = monotonic() - start
-            timings.add(elapsed)
+            end = perf_counter()
+            stages = None
+            if writer is not None:
+                stages = {
+                    "begin": round((entered - start) * 1000, 2),
+                    "primary": round((db.committed_at - entered) * 1000, 2),
+                    "archive_and_close": round((end - db.committed_at) * 1000, 2),
+                }
+            timings.add(end - start, stages)
             if active:
-                publishing.add(elapsed)
+                publishing.add(end - start, stages)
             stop.wait(0.04)
     finally:
         stop.set()
@@ -144,7 +160,10 @@ def combine(pairs, pos):
         t = pair[pos]
         assert pair[0].bins
         total.bins.update(t.bins)
-        total.maximum = max(total.maximum, t.maximum)
+        total.slow += t.slow
+        if t.maximum > total.maximum:
+            total.maximum = t.maximum
+            total.stages = t.stages
     return total.result()
 
 
@@ -181,22 +200,37 @@ def verify(engine, size, writes, job):
         return result["count"]
 
 
-def exercise(root, engine, size, seconds, writers, readers):
+def exercise(root, engine, size, seconds, writers, readers, report_seconds, pin_report):
     prepare(root, engine, size)
     stop = Event()
     process = psutil.Process()
     wal = root / "seclog.db-wal"
     samples = []
-    with ThreadPoolExecutor(max_workers=writers + readers) as pool:
-        start = monotonic()
+    peak_wal = 0
+    reports = None
+    max_batch = {}
+    with ThreadPoolExecutor(max_workers=writers + readers + 1) as pool:
+        if report_seconds:
+            ready = Event()
+            reports = pool.submit(
+                report_loop, engine, report_seconds, ready, stop, pin_report
+            )
+            if not ready.wait(60):
+                stop.set()
+                raise TimeoutError("Report did not start")
+        start = perf_counter()
         tasks = [
             pool.submit(client_loop, engine, i if i < writers else None, stop)
             for i in range(writers + readers)
         ]
         try:
             while True:
-                job = publish(engine, size)
-                elapsed = monotonic() - start
+                job, batches = publish(engine, size)
+                elapsed = perf_counter() - start
+                for table, duration in batches.items():
+                    max_batch[table] = max(max_batch.get(table, 0), duration)
+                wal_size = wal.stat().st_size if wal.exists() else 0
+                peak_wal = max(peak_wal, wal_size)
                 if (
                     not samples
                     or elapsed - samples[-1]["elapsed"] >= 60
@@ -205,10 +239,9 @@ def exercise(root, engine, size, seconds, writers, readers):
                     sample = {
                         "elapsed": round(elapsed, 2),
                         "generation": job,
+                        "max_batch_ms": max_batch.copy(),
                         "rss_mib": round(process.memory_info().rss / 2**20, 2),
-                        "wal_mib": round(wal.stat().st_size / 2**20, 2)
-                        if wal.exists()
-                        else 0,
+                        "wal_mib": round(wal_size / 2**20, 2),
                     }
                     samples.append(sample)
                     print(json.dumps(sample), file=sys.stderr, flush=True)
@@ -217,6 +250,15 @@ def exercise(root, engine, size, seconds, writers, readers):
         finally:
             stop.set()
         pairs = [task.result() for task in tasks]
+        results = reports.result() if reports else None
+        if results:
+            assert results["overlapping_publications"] and results["overlapping_edits"]
+    assert elapsed >= seconds
+    with engine.connect() as conn:
+        busy, frames, saved = conn.exec_driver_sql(
+            "PRAGMA wal_checkpoint(PASSIVE)"
+        ).one()
+        assert not busy and frames == saved
     writes = combine(pairs[:writers], 0)
     count = verify(engine, size, writes["count"], job)
     return {
@@ -225,22 +267,35 @@ def exercise(root, engine, size, seconds, writers, readers):
         "writers": writers,
         "readers": readers,
         "publications": job - 1,
+        "max_batch_ms": max_batch,
         "writes": writes,
         "publication_writes": combine(pairs[:writers], 1),
         "reads": combine(pairs[writers:], 0),
         "audit_count": count,
         "peak_mib": round(peak_memory(), 2),
         "samples": samples,
+        "max_sampled_wal_mib": round(peak_wal / 2**20, 2),
+        "report_seconds": report_seconds,
+        "reports": results,
         "verified": True,
     }
 
 
-def run(size, seconds, writers, readers):
+def run(size, seconds, writers, readers, report_seconds=0, pin_report=False):
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         engine = database(root)
         try:
-            return exercise(root, engine, size, seconds, writers, readers)
+            return exercise(
+                root,
+                engine,
+                size,
+                seconds,
+                writers,
+                readers,
+                report_seconds,
+                pin_report,
+            )
         finally:
             engine.dispose()
 
@@ -251,7 +306,22 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=600)
     parser.add_argument("--writers", type=int, default=8)
     parser.add_argument("--readers", type=int, default=3)
+    parser.add_argument(
+        "--report-seconds",
+        type=int,
+        default=0,
+        help="Pause each streamed report after its first chunk (0 disables)",
+    )
+    parser.add_argument(
+        "--pin-report",
+        action="store_true",
+        help="Control: retain the read snapshot while the client pauses",
+    )
     args = parser.parse_args()
+    if args.pin_report and not args.report_seconds:
+        parser.error("--pin-report requires --report-seconds")
+    if not 0 <= args.report_seconds <= args.seconds:
+        parser.error("Report delay must be between 0 and the test duration")
     if args.seconds < 1 or args.size < 10 or args.size % 10:
         parser.error("Positive duration and a positive multiple of 10 records required")
     if min(args.writers, args.readers) < 1 or args.writers + args.readers > 12:

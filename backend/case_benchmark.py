@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import SpooledTemporaryFile, TemporaryDirectory, TemporaryFile
 from time import perf_counter
 from zipfile import ZipFile
 
@@ -25,7 +25,7 @@ from app.db import database, transaction
 from app.evidence import rebuild_timeline
 from app.history import Search
 from app.ingest import HEADER
-from app.reports import chunks
+from app.reports import SPOOL_LIMIT, chunks, prepare_download
 from app.streaming import LARGE_RECORDS
 from benchmark import peak_memory
 
@@ -114,10 +114,13 @@ def verify_chapter(archive, key, count, pattern, start):
     return pages, groups if groups > 1 else 0
 
 
-def measure_bundle(db, n, history):
+def measure_bundle(engine, n, history):
     start = perf_counter()
-    with TemporaryFile() as file:
-        for block in chunks(db, get_case(db, 1), paged=True):
+    with SpooledTemporaryFile(max_size=SPOOL_LIMIT) as spool, TemporaryFile() as file:
+        with transaction(engine) as db:
+            stream = prepare_download(spool, chunks(db, get_case(db, 1), paged=True))
+        prepared = perf_counter() - start
+        for block in stream:
             file.write(block)
         elapsed = perf_counter() - start
         length = file.tell()
@@ -139,6 +142,7 @@ def measure_bundle(db, n, history):
             assert len(archive.namelist()) == files + directories
     return {
         "seconds": elapsed,
+        "prepared_s": prepared,
         "bytes": length,
         "pages": pages,
         "rows": n,
@@ -231,10 +235,10 @@ def run(root, n, engine, *, paged=False, history=0):
         with transaction(engine, True) as db:
             seed_history(db, history)
         workbench = measure_history(engine, history + 1)
-    with transaction(engine) as db:
-        if paged:
-            exports = {"bundle": measure_bundle(db, n, history)}
-        else:
+    if paged:
+        exports = {"bundle": measure_bundle(engine, n, history)}
+    else:
+        with transaction(engine) as db:
             exports = {
                 "markdown": measure_export(db, n, False),
                 "html": measure_export(db, n, True),

@@ -2,7 +2,8 @@ import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Annotated
+from tempfile import SpooledTemporaryFile
+from typing import Annotated, BinaryIO
 
 from fastapi import Depends, Request
 from fastapi.responses import Response, StreamingResponse
@@ -12,8 +13,8 @@ from .access import audit
 from .book import bundle
 from .case_access import get_case
 from .cases import case_info, history_counts
-from .db import Store, transaction
-from .evidence import case_total, session
+from .db import transaction
+from .evidence import DB, case_total
 from .report_data import formatters, main_rows, summarize, windows_rows
 
 SECTIONS = (
@@ -53,11 +54,30 @@ env = Environment(
 env.filters["safe_text"] = clean
 
 
-# A streaming response is consumed after the endpoint returns. Keep a single
-# read snapshot until the last chunk, including disconnects.
-ReportDB = Annotated[Store, Depends(session, scope="request")]
 CHUNK_BYTES = 64 * 1024
 PREVIEW_SIZE = 50
+SPOOL_LIMIT = 1024 * 1024
+
+
+def report_file():
+    # Only the private file lives for the lifetime of the HTTP response.
+    # FastAPI also closes it on a failed render or interrupted transfer.
+    with SpooledTemporaryFile(max_size=SPOOL_LIMIT) as file:
+        yield file
+
+
+ReportFile = Annotated[BinaryIO, Depends(report_file, scope="request")]
+
+
+def prepare_download(file, blocks):
+    # Finish a consistent render within the function-scoped DB transaction.
+    # A slow client can then consume the file without pinning any WAL frames.
+    # Close the render generator on the same thread even if the spool fills.
+    with closing(blocks):
+        for block in blocks:
+            file.write(block)
+    file.seek(0)
+    return iter(lambda: file.read(CHUNK_BYTES), b"")
 
 
 def chunks(db, case, *, html=False, paged=False):
@@ -65,9 +85,8 @@ def chunks(db, case, *, html=False, paged=False):
     cid = case["id"]
     total = case_total(db, cid)
     template = env.get_template("report.html.j2" if html else "report.md.j2")
-    # An empty SQLite filename opens a disposable private database. Starlette
-    # may advance the iterator on different worker threads, always serially.
-    with closing(sqlite3.connect("", check_same_thread=False)) as scratch:
+    # An empty SQLite filename opens a disposable private database for the render.
+    with closing(sqlite3.connect("")) as scratch:
         lengths, summary = summarize(db, cid, scratch)
         context = dict(
             sections=SECTIONS,
@@ -96,19 +115,19 @@ def encode(tokens):
         yield bytes(buffer)
 
 
-def paged_report(cid: int, db: ReportDB, request: Request):
+def paged_report(cid: int, db: DB, request: Request, file: ReportFile):
     case = report_case(cid, db, request)
     return StreamingResponse(
-        chunks(db, case, paged=True),
+        prepare_download(file, chunks(db, case, paged=True)),
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="IR-{cid:03}.zip"'},
     )
 
 
-def download(db, case, *, html=False):
+def download(file, db, case, *, html=False):
     ext = "html" if html else "md"
     return StreamingResponse(
-        chunks(db, case_info(db, case["id"]), html=html),
+        prepare_download(file, chunks(db, case_info(db, case["id"]), html=html)),
         media_type="text/html" if html else "text/markdown",
         headers={
             "Content-Disposition": f'attachment; filename="IR-{case["id"]:03}.{ext}"'
@@ -128,14 +147,14 @@ def report_case(cid, db, request, preview=False):
     return case
 
 
-def html_report(cid: int, db: ReportDB, request: Request):
-    return download(db, report_case(cid, db, request), html=True)
+def html_report(cid: int, db: DB, request: Request, file: ReportFile):
+    return download(file, db, report_case(cid, db, request), html=True)
 
 
-def report(cid: int, db: ReportDB, request: Request, preview: bool = False):
+def report(cid: int, db: DB, request: Request, file: ReportFile, preview: bool = False):
     case = report_case(cid, db, request, preview)
     if not preview:
-        return download(db, case)
+        return download(file, db, case)
     counts = history_counts(db, cid)
     total = case_total(db, cid)
     if max(total, *counts.values()) > PREVIEW_SIZE:
@@ -158,4 +177,4 @@ def report(cid: int, db: ReportDB, request: Request, preview: bool = False):
                 f"| {e['occurred_at_utc']} | {clean(e['source_event_id'])} | {e['role']} | {e['action']} {e['outcome']} | {e['import_id']} / {e['row_no']} |"
             )
         return Response("\n".join(lines), media_type="text/markdown")
-    return download(db, case)
+    return download(file, db, case)

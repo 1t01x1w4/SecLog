@@ -207,7 +207,7 @@ def history(cid: int, section: Section, db: DB, query: Annotated[Search, Query()
 def history_counts(db, cid):
     return db.one(
         """SELECT (SELECT count(*) FROM case_alerts WHERE case_id=?) AS alert_count,
-        (SELECT count(*) FROM case_entries WHERE case_id=?) AS entry_count""",
+        coalesce((SELECT total FROM entry_totals WHERE case_id=?),0) AS entry_count""",
         cid,
         cid,
     )

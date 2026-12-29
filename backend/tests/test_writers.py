@@ -12,6 +12,20 @@ from app.access import audit
 from app.db import WriterQueue, transaction
 
 
+def test_pressure_pacing_needs_an_active_request_and_expires(monkeypatch):
+    gate = WriterQueue()
+    clock = [1.0]
+    monkeypatch.setattr("app.db.perf_counter", lambda: clock[0])
+    with gate.foreground():
+        assert not gate.under_pressure()
+        clock[0] += 0.3
+    assert not gate.under_pressure()
+    with gate.foreground():
+        assert gate.under_pressure()
+        clock[0] += 2
+        assert not gate.under_pressure()
+
+
 def test_timeout_removes_only_the_waiting_ticket():
     gate = WriterQueue()
     with gate.turn():

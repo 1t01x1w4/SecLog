@@ -4,7 +4,14 @@ from contextlib import contextmanager
 from time import perf_counter
 
 from .db import unit
-from .generations import ALERT_FIELDS, recover, reserve, write_chunks
+from .generations import (
+    ALERT_FIELDS,
+    checkpoint,
+    managed_checkpoints,
+    recover,
+    reserve,
+    write_chunks,
+)
 
 STATE_SQL = """INSERT INTO analysis_state VALUES(?,?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET
         revision=excluded.revision,event_id=excluded.event_id,gateway_id=excluded.gateway_id,summary=excluded.summary,generation=excluded.generation"""
@@ -62,44 +69,51 @@ def require_writer(db, actor):
 
 @contextmanager
 def staged_analysis(engine, job, analyze):
-    source = job["source"]
     with engine.connect() as conn:
         # TEMP tables are private to this physical connection. Discard on every exit.
         conn.detach()
-        # A previous job may have committed but failed to discard its journal.
-        recover(conn)
-        with unit(conn) as snapshot:
-            require_writer(snapshot, job["actor"])
-            original = inputs(snapshot, source)
-            prepare(snapshot)
-            result = analyze(snapshot, source, full=job["full"])
+        with managed_checkpoints(conn), build(conn, job, analyze) as prepared:
+            yield prepared
 
-        def validate(db):
-            require_writer(db, job["actor"])
-            if original != inputs(db, source):
-                raise InputsChanged
 
-        state = snapshot.next_state
-        reserved = False
-        try:
-            if state:
-                with unit(conn, True, wait_for_writer=True) as db:
-                    validate(db)
-                    base = reserve(db, job)
-                reserved = True
-                # Limit the larger index cache to the private writer after calculation.
-                with conn.begin():
-                    conn.exec_driver_sql("PRAGMA cache_size=-24576")
-                start = perf_counter()
-                write_chunks(conn, base)
-                result["write_ms"] = round((perf_counter() - start) * 1000, 2)
-                result["generation"] = job["id"]
-            elif original[2] and original[2].generation is not None:
-                result["generation"] = original[2].generation
+@contextmanager
+def build(conn, job, analyze):
+    source = job["source"]
+    # A previous job may have committed but failed to discard its journal.
+    recover(conn)
+    with unit(conn) as snapshot:
+        require_writer(snapshot, job["actor"])
+        original = inputs(snapshot, source)
+        prepare(snapshot)
+        result = analyze(snapshot, source, full=job["full"])
+
+    def validate(db):
+        require_writer(db, job["actor"])
+        if original != inputs(db, source):
+            raise InputsChanged
+
+    state = snapshot.next_state
+    reserved = False
+    try:
+        if state:
             with unit(conn, True, wait_for_writer=True) as db:
                 validate(db)
-                publish(db, source, state)
-                yield db, result
-        finally:
-            if reserved:
-                recover(conn)
+                base = reserve(db, job)
+            reserved = True
+            # Limit the larger index cache to the private writer after calculation.
+            with conn.begin():
+                conn.exec_driver_sql("PRAGMA cache_size=-24576")
+            start = perf_counter()
+            result["max_batch_ms"] = write_chunks(conn, base)
+            result["write_ms"] = round((perf_counter() - start) * 1000, 2)
+            result["generation"] = job["id"]
+        elif original[2] and original[2].generation is not None:
+            result["generation"] = original[2].generation
+        with unit(conn, True, wait_for_writer=True) as db:
+            validate(db)
+            publish(db, source, state)
+            yield db, result
+    finally:
+        if reserved:
+            recover(conn)
+    checkpoint(conn)

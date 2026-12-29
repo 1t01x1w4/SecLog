@@ -54,7 +54,7 @@ def database(root):
                 record.info["checkpoint_pages"] = conn.execute(
                     "PRAGMA wal_autocheckpoint"
                 ).fetchone()[0]
-                # The publication helper owns checkpoints during this interval.
+                # The detached worker owns checkpoints during this interval.
                 conn.execute("PRAGMA wal_autocheckpoint=0")
         elif "checkpoint_pages" in record.info:
             pages = record.info.pop("checkpoint_pages")
@@ -96,6 +96,7 @@ class WriterQueue:
         self.idle = Event()
         self.idle.set()
         self.active_requests = 0
+        self.slow_until = 0.0
         self.quiet = Event()
         self.quiet.set()
 
@@ -103,6 +104,7 @@ class WriterQueue:
     def foreground(self):
         # A request still needs disk time after releasing its FIFO ticket.
         # Only background work waits for this signal, never another request.
+        start = perf_counter()
         with self.lock:
             self.active_requests += 1
             self.quiet.clear()
@@ -110,9 +112,18 @@ class WriterQueue:
             yield
         finally:
             with self.lock:
+                end = perf_counter()
+                if end - start >= 0.150:
+                    self.slow_until = end + 1.0
                 self.active_requests -= 1
                 if not self.active_requests:
                     self.quiet.set()
+
+    def under_pressure(self):
+        # Only pace the publisher when requests are still arriving. A past
+        # spike must not penalize a subsequent quiet period.
+        with self.lock:
+            return self.active_requests > 0 and perf_counter() < self.slow_until
 
     @contextmanager
     def turn(self, timeout=60):

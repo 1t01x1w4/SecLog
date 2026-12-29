@@ -1,15 +1,18 @@
 """Bounded write transactions; readers keep seeing the old generation until commit."""
 
-from time import perf_counter
+from contextlib import contextmanager
+from time import perf_counter, sleep
 
 from fastapi import HTTPException
 
 from .db import unit
 
 BATCH = 3000
-CHECKPOINT_THRESHOLD = 10_000
 CHECKPOINT_INTERVAL = 4
 FOREGROUND_GRACE = 0.040
+PINNED_FRAMES = 16_384
+LARGE_ALERT_HISTORY = 50_000
+INDEXED_ALERT_BATCH = 256
 TABLES = ("projections", "retired", "revived", "new_alerts", "new_refs")
 ALERT_FIELDS = "source,rule,version,group_key,start_at,end_at,trigger_id,triggered_at,severity,fingerprint,snapshot"
 
@@ -114,74 +117,92 @@ def chunk_bounds(db, table, lo, limit):
     return lo, end, False
 
 
-def checkpoint(engine):
-    # A long reader may pin WAL pages. PASSIVE does not wait for that reader.
-    with engine.connect() as helper:
-        helper.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)").close()
+def checkpoint(conn):
+    # PASSIVE never waits for a pinned reader. A large backlog means the
+    # next checkpoint could otherwise compete with foreground fsyncs.
+    with conn.begin():
+        _, frames, saved = conn.exec_driver_sql(
+            "PRAGMA main.wal_checkpoint(PASSIVE)"
+        ).one()
+    return frames - saved
 
 
-def write_chunks(conn, base):
-    # Look only as far as the threshold, including for sparse projection IDs.
-    with unit(conn) as db:
-        large = any(
-            db.run(
-                f"SELECT 1 FROM {table} LIMIT 1 OFFSET ?", (CHECKPOINT_THRESHOLD - 1,)
-            ).first()
-            for table in TABLES
-        )
-    if not large:
-        write_batches(conn, base)
-        return
-
+@contextmanager
+def managed_checkpoints(conn):
+    """Keep automatic WAL backfill out of writer turns for the entire job."""
     active = conn.info["checkpointing"]
     with conn.begin():
-        # Automatic checkpoints run inside commit while our FIFO ticket is
-        # still held. Checkpoint explicitly between committed batches.
         original = conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar()
         conn.exec_driver_sql("PRAGMA wal_autocheckpoint=0")
     active.set()
     try:
-        lag = 0
-
-        def schedule():
-            nonlocal lag
-            # Bound foreground preference. Avoid overlapping two bulk disk
-            # operations, and never hold the FIFO ticket across a checkpoint.
-            gate = conn.info["admission"]
-            gate.quiet.wait(timeout=FOREGROUND_GRACE)
-            lag += 1
-            if lag == CHECKPOINT_INTERVAL:
-                checkpoint(conn.engine)
-                gate.quiet.wait(timeout=FOREGROUND_GRACE)
-                lag = 0
-
-        write_batches(conn, base, schedule)
-        if lag:
-            checkpoint(conn.engine)
+        yield
     finally:
         active.clear()
         with conn.begin():
             conn.exec_driver_sql(f"PRAGMA wal_autocheckpoint={original}")
 
 
+def write_chunks(conn, base):
+    lag = 0
+    backlog = checkpoint(conn)
+    gate = conn.info["admission"]
+
+    def schedule():
+        nonlocal lag, backlog
+        # Bound foreground preference, even with a continuous stream of edits.
+        if backlog >= PINNED_FRAMES and gate.under_pressure():
+            # Let the disk drain even when a burst just ended.
+            sleep(2 * FOREGROUND_GRACE)
+        gate.quiet.wait(timeout=FOREGROUND_GRACE)
+        lag += 1
+        if lag == CHECKPOINT_INTERVAL:
+            backlog = checkpoint(conn)
+            gate.quiet.wait(timeout=FOREGROUND_GRACE)
+            lag = 0
+
+    longest = write_batches(conn, base, schedule)
+    if lag:
+        checkpoint(conn)
+    return longest
+
+
 def next_limit(limit, ceiling, elapsed):
     """Use the complete writer turn, including the SQLite commit, as feedback."""
     if elapsed > 0.026:
-        return max(min(BATCH, 1000), limit // 2)
+        return max(min(BATCH, 1000, ceiling), limit // 2)
     if elapsed < 0.012:
         return min(ceiling, limit + max(1, limit // 2))
     return limit
 
 
-def write_batches(conn, base, after_commit=None):
+def warm_alert_index(db, lo, hi):
+    # A new version can touch a different leaf of the fingerprint index for
+    # every alert. Read those pages on the same connection before BEGIN
+    # IMMEDIATE. The INSERT still performs the authoritative uniqueness check.
+    db.run(
+        """SELECT count(a.id) FROM new_alerts n LEFT JOIN alerts a
+        ON a.fingerprint=n.fingerprint AND a.snapshot=n.snapshot
+        WHERE n.rowid>? AND n.rowid<=?""",
+        (lo, hi),
+    ).scalar()
+
+
+def write_batches(conn, base, after_commit):
+    longest = {}
     for table in TABLES:
+        large_index = table == "new_alerts" and base >= LARGE_ALERT_HISTORY
         ceiling = 3000 if table == "new_alerts" else 9000
+        if large_index:
+            ceiling = INDEXED_ALERT_BATCH
         limit = min(BATCH, ceiling)
         lo = 0
         while True:
             # Scan the private table outside the writer lock.
             with unit(conn) as db:
                 lo, hi, compact = chunk_bounds(db, table, lo, limit)
+                if large_index and hi > lo:
+                    warm_alert_index(db, lo, hi)
             if hi is None or hi <= lo:
                 break
             with unit(conn, True, wait_for_writer=True) as db:
@@ -203,10 +224,12 @@ def write_batches(conn, base, after_commit=None):
                         WHERE rowid>? AND rowid<=?""",
                         (base, lo, hi),
                     )
-            limit = next_limit(limit, ceiling, perf_counter() - start)
+            elapsed = perf_counter() - start
+            longest[table] = max(longest.get(table, 0), round(elapsed * 1000, 2))
+            limit = next_limit(limit, ceiling, elapsed)
             lo = hi
-            if after_commit:
-                after_commit()
+            after_commit()
+    return longest
 
 
 def drain(conn, statement, args=()):

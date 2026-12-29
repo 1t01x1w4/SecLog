@@ -39,9 +39,10 @@ def test_visibility_during_publication(client, monkeypatch, conflict):
     write = staging.write_chunks
 
     def pause(conn, base):
-        write(conn, base)
+        batches = write(conn, base)
         written.set()
         assert release.wait(15)
+        return batches
 
     monkeypatch.setattr(generations, "BATCH", 2)
     monkeypatch.setattr(staging, "write_chunks", pause)
@@ -131,15 +132,14 @@ def test_checkpoint_during_publication(client, monkeypatch, fail):
     seen = []
     original_checkpoint = generations.checkpoint
 
-    def check(engine):
+    def check(worker):
         with engine.connect() as conn:
             assert conn.info["checkpointing"].is_set()
             seen.append(conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar())
         if fail:
             raise RuntimeError("interrupted checkpoint")
-        original_checkpoint(engine)
+        return original_checkpoint(worker)
 
-    monkeypatch.setattr(generations, "CHECKPOINT_THRESHOLD", 1)
     monkeypatch.setattr(generations, "checkpoint", check)
     job = wait(client, submit(client))
     # Foreground requests must not run checkpoints on commit.
@@ -157,12 +157,11 @@ def test_checkpoint_never_holds_the_writer_turn(client, monkeypatch):
     resume = Event()
     original = generations.checkpoint
 
-    def pause(engine):
+    def pause(worker):
         started.set()
         assert resume.wait(timeout=8)
-        original(engine)
+        return original(worker)
 
-    monkeypatch.setattr(generations, "CHECKPOINT_THRESHOLD", 1)
     monkeypatch.setattr(generations, "checkpoint", pause)
     job = submit(client)
     try:
@@ -183,6 +182,64 @@ def test_checkpoint_never_holds_the_writer_turn(client, monkeypatch):
         resume.set()
     assert wait(client, job)["state"] == "done"
     assert client.get("/api/cases/1").json()["entries"][-1]["content"] == "checkpoint"
+
+
+def test_alert_index_is_read_before_taking_writer_turn(client, monkeypatch):
+    prepare(client)
+    original = generations.warm_alert_index
+    seen = []
+
+    def observe(db, lo, hi):
+        assert db._gate.idle.is_set()
+        assert 0 < hi - lo <= 1
+        seen.append((lo, hi))
+        original(db, lo, hi)
+
+    monkeypatch.setattr(generations, "LARGE_ALERT_HISTORY", 1)
+    monkeypatch.setattr(generations, "INDEXED_ALERT_BATCH", 1)
+    monkeypatch.setattr(generations, "warm_alert_index", observe)
+    job = wait(client, submit(client))
+    assert job["state"] == "done" and seen
+    assert job["result"]["max_batch_ms"]["new_alerts"] >= 0
+    assert len(seen) == job["result"]["added"]
+    assert generations.next_limit(1, 1, 0.050) == 1
+
+
+def test_large_checkpoint_reports_pinned_frames(client):
+    engine = client.app.state.engine
+    with engine.connect() as worker, transaction(engine) as snapshot:
+        snapshot.run("SELECT count(*) FROM jobs").scalar()
+        with worker.begin():
+            worker.exec_driver_sql("PRAGMA wal_autocheckpoint=0")
+            worker.exec_driver_sql("CREATE TABLE large_test(payload BLOB)")
+            worker.exec_driver_sql("INSERT INTO large_test VALUES(zeroblob(18000000))")
+        assert generations.checkpoint(worker) > 0
+        assert snapshot.run("SELECT count(*) FROM jobs").scalar() == 0
+    with engine.connect() as conn:
+        assert generations.checkpoint(conn) == 0
+
+
+@pytest.mark.parametrize(
+    ("backlog", "pressure", "expected"),
+    [
+        (generations.PINNED_FRAMES, True, True),
+        (generations.PINNED_FRAMES - 1, True, False),
+        (generations.PINNED_FRAMES, False, False),
+    ],
+)
+def test_pacing_requires_both_backlog_and_foreground_pressure(
+    client, monkeypatch, backlog, pressure, expected
+):
+    prepare(client)
+    pauses = []
+    monkeypatch.setattr(generations, "sleep", pauses.append)
+    monkeypatch.setattr(generations, "checkpoint", lambda conn: backlog)
+    with client.app.state.engine.connect() as conn:
+        gate = conn.info["admission"]
+    monkeypatch.setattr(gate, "under_pressure", lambda: pressure)
+    assert wait(client, submit(client))["state"] == "done"
+    assert bool(pauses) is expected
+    assert all(t == 2 * generations.FOREGROUND_GRACE for t in pauses)
 
 
 def test_commit_cost_limits_batch_growth():

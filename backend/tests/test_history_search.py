@@ -1,8 +1,12 @@
 """Search is scoped before counting, locating, hydrating or returning a cursor."""
 
+import json
+
 import pytest
 from test_timeline import create_case, sample
 
+from app import history
+from app.cases import history_counts
 from app.db import transaction
 
 URL = "/api/cases/1/history/entries"
@@ -33,6 +37,122 @@ def notes(client):
         db.run("""INSERT INTO case_entries(case_id,kind,author,recorded_at,content,event_id)
             VALUES(2,'笔记','甲','2026-12-01T10:00:00+00:00','Alpha%_only_other_case',1)""")
     return client
+
+
+def test_upgrade_backfills_existing_tasks_and_counts(tmp_path):
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    from app.db import database
+    from app.ledger import Ledger
+    from app.main import ROOT
+
+    config = Config()
+    config.set_main_option("script_location", str(ROOT / "backend/migrations"))
+    engine = create_engine("sqlite:///" + (tmp_path / "seclog.db").as_posix())
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, "012")
+        conn.exec_driver_sql("""INSERT INTO cases(title,owner,source,created_at)
+                VALUES('Old','test','demo','then')""")
+        conn.exec_driver_sql(
+            """INSERT INTO case_entries(case_id,kind,author,recorded_at,content,task)
+                VALUES(1,'任务','test','then','旧记录',?)""",
+            (json.dumps({"target": "历史目标"}),),
+        )
+        # Simulate an existing ledger by preparing a valid empty archive.
+        Ledger(tmp_path).initialize(conn, True)
+    engine.dispose()
+
+    engine = database(tmp_path)
+    try:
+        with transaction(engine) as db:
+            assert history_counts(db, 1)["entry_count"] == 1
+            assert (
+                history.search_entries(db, 1, history.Search(q="历史目标"))["total"]
+                == 1
+            )
+    finally:
+        engine.dispose()
+
+
+def test_index_matches_scan_for_literal_text_and_cursors(notes, monkeypatch):
+    with transaction(notes.app.state.engine, True) as db:
+        assert history.has_index(db)
+        task = json.dumps({"target": '登录"核验"\\n', "owner": "值班员甲"})
+        db.run(
+            "UPDATE case_entries SET content=?,task=? WHERE id=2",
+            ('A_百分比% OR (NEAR "X") *-🧑‍💻\x00后续内容', task),
+        )
+        queries = [
+            history.Search(q=q)
+            for q in (
+                "百分比%",
+                'near "x"',
+                "OR (",
+                "🧑‍💻",
+                "后续内容",
+                "百分",
+                "%",
+                '登录"核验"',
+                "值班员甲",
+                "owner",
+                '" "相邻',
+                '") *-',
+                '"""',
+                "NO MATCH",
+                "比% OR",
+                "alpha%_",
+                "\\n",
+                "\x00后续",
+                "Alpha%_only_other_case",
+            )
+        ]
+        queries += [
+            history.Search(q="Alpha", size=5, through=90, kind="笔记", **args)
+            for args in ({"before": 56}, {"after": 30}, {"locate": 40})
+        ]
+        indexed = [history.search_entries(db, 1, q) for q in queries]
+        monkeypatch.setattr(history, "has_index", lambda db: False)
+        assert indexed == [history.search_entries(db, 1, q) for q in queries]
+
+
+def test_dense_term_switches_to_exact_case_scan(notes):
+    with transaction(notes.app.state.engine) as db:
+        assert history.dense_term(db, 1, "alpha")
+        assert not history.dense_term(db, 1, "alpha%_10")
+        assert not history.dense_term(db, 2, "alpha")
+        page = history.search_entries(db, 1, history.Search(q="Alpha"))
+        assert page["total"] == 99
+        older = history.search_entries(
+            db,
+            1,
+            history.Search(
+                q="Alpha", before=page["next_before"], through=page["through"]
+            ),
+        )
+        assert older["items"][-1]["id"] == page["items"][0]["id"] - 1
+
+
+def test_index_and_counts_follow_moves_deletes_and_rollback(notes):
+    engine = notes.app.state.engine
+    query = history.Search(q="一次性")
+    with transaction(engine, True) as db:
+        db.run("UPDATE case_entries SET content='一次性记录' WHERE id=2")
+        assert history.search_entries(db, 1, query)["total"] == 1
+        db.run("UPDATE case_entries SET case_id=2 WHERE id=2")
+        assert history.search_entries(db, 1, query)["total"] == 0
+        assert history.search_entries(db, 2, query)["total"] == 1
+        assert history_counts(db, 2)["entry_count"] == 2
+    with pytest.raises(RuntimeError), transaction(engine, True) as db:
+        db.run("DELETE FROM case_entries WHERE id=2")
+        assert history.search_entries(db, 2, query)["total"] == 0
+        assert history_counts(db, 2)["entry_count"] == 1
+        raise RuntimeError("rollback")
+    with transaction(engine) as db:
+        assert history.search_entries(db, 2, query)["total"] == 1
+        assert history_counts(db, 2)["entry_count"] == 2
 
 
 def test_intersection_literals_tasks_and_utc_dates(notes):
