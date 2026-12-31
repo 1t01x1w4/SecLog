@@ -1,11 +1,9 @@
 import re
-import sqlite3
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
-from tempfile import SpooledTemporaryFile
-from typing import Annotated, BinaryIO
+from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 
@@ -16,6 +14,7 @@ from .cases import case_info, history_counts
 from .db import transaction
 from .evidence import case_total, session
 from .report_data import formatters, main_rows, summarize, windows_rows
+from .spool import OutputSpool, ReportSpace, SpaceExhausted
 from .transfer import CHUNK_BYTES, Transfer
 
 SECTIONS = (
@@ -60,14 +59,9 @@ PREVIEW_SIZE = 50
 SPOOL_LIMIT = 1024 * 1024
 
 
-def report_file():
-    # Only the private file lives for the lifetime of the HTTP response.
-    # FastAPI also closes it on a failed render or interrupted transfer.
-    with SpooledTemporaryFile(max_size=SPOOL_LIMIT) as file:
+def report_file(space=None):
+    with closing(OutputSpool(space or ReportSpace(), SPOOL_LIMIT)) as file:
         yield file
-
-
-ReportFile = Annotated[BinaryIO, Depends(report_file, scope="request")]
 
 
 def prepare_download(file, blocks):
@@ -77,27 +71,29 @@ def prepare_download(file, blocks):
     with closing(blocks):
         for block in blocks:
             file.write(block)
-    file.seek(0)
     return iter(lambda: file.read(CHUNK_BYTES), b"")
 
 
-def delivery(file: ReportFile):
-    with closing(Transfer(file)) as transfer:
+def delivery(request: Request):
+    with (
+        contextmanager(report_file)(request.app.state.report_space) as file,
+        closing(Transfer(file)) as transfer,
+    ):
         yield transfer
 
 
 Delivery = Annotated[Transfer, Depends(delivery, scope="request")]
 
 
-def chunks(db, case, *, html=False, paged=False, overview=None):
+def chunks(db, case, *, html=False, paged=False, overview=None, space=None):
     cid = case["id"]
 
-    def pages():
+    def pages(scratch):
         template = env.get_template(
             "report.html.j2" if html or paged else "report.md.j2"
         )
         # Begin the full redaction pass only after the numeric overview.
-        with closing(sqlite3.connect("")) as scratch, ExitStack() as cursors:
+        with ExitStack() as cursors:
             lengths, summary = summarize(db, cid, scratch)
             # A disconnected client may stop mid-page, before SQLite has
             # exhausted these results. Finalize them before returning the DB.
@@ -125,7 +121,10 @@ def chunks(db, case, *, html=False, paged=False, overview=None):
             else:
                 yield None, template.generate(**context)
 
-    with closing(pages()) as documents:
+    with (
+        (space or ReportSpace()).scratch() as scratch,
+        closing(pages(scratch)) as documents,
+    ):
         if paged:
             yield from bundle(documents, encode, overview)
             return
@@ -154,11 +153,15 @@ def encode(tokens):
 
 
 def render(transfer, db, case, *, html=False, paged=False):
+    # Reserve before the first byte so capacity failures have an HTTP status.
     cid = case["id"]
     total = case_total(db, cid)
     counts = history_counts(db, cid)
     if max(total, *counts.values()) < EARLY_ROWS:
-        return prepare_download(transfer.file, chunks(db, case, html=html, paged=paged))
+        return prepare_download(
+            transfer.file,
+            chunks(db, case, html=html, paged=paged, space=transfer.file.space),
+        )
 
     # Before redaction, only numeric fields and fixed instructions may be released.
     overview = (
@@ -169,7 +172,16 @@ def render(transfer, db, case, *, html=False, paged=False):
         overview += "\n解压全部文件后，打开 index.html 查阅目录和完整报告。\n"
     with (
         db.interrupt_on(transfer.cancelled),
-        closing(chunks(db, case, html=html, paged=paged, overview=overview)) as blocks,
+        closing(
+            chunks(
+                db,
+                case,
+                html=html,
+                paged=paged,
+                overview=overview,
+                space=transfer.file.space,
+            )
+        ) as blocks,
     ):
         for block in blocks:
             if transfer.cancelled.is_set():
@@ -186,7 +198,10 @@ def download(cid, request, transfer, ext, *, preview=False):
                 return response
             return render(transfer, db, case, html=ext == "html", paged=ext == "zip")
 
-    stream = transfer.start(request.app.state.exports, produce)
+    try:
+        stream = transfer.start(request.app.state.exports, produce)
+    except SpaceExhausted as exc:
+        raise HTTPException(507, "报告临时空间不足，请稍后重试") from exc
     if isinstance(stream, Response):
         return stream
     return StreamingResponse(

@@ -25,7 +25,7 @@ def building(db):
 
 
 def alert_table(db):
-    return "prior_alerts" if building(db) else "alerts"
+    return "public_prior_alerts" if building(db) else "public_alerts"
 
 
 def restore_page(db, rows):
@@ -123,10 +123,15 @@ def chunk_bounds(db, table, lo, limit):
 def checkpoint(conn):
     # PASSIVE never waits for a pinned reader. A large backlog means the
     # next checkpoint could otherwise compete with foreground fsyncs.
+    start = perf_counter()
     with conn.begin():
         _, frames, saved = conn.exec_driver_sql(
             "PRAGMA main.wal_checkpoint(PASSIVE)"
         ).one()
+    if "checkpoint_ms" in conn.info:
+        elapsed = (perf_counter() - start) * 1000
+        conn.info["checkpoint_ms"] += elapsed
+        conn.info["max_checkpoint_ms"] = max(conn.info["max_checkpoint_ms"], elapsed)
     return frames - saved
 
 
@@ -137,11 +142,14 @@ def managed_checkpoints(conn):
     with conn.begin():
         original = conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar()
         conn.exec_driver_sql("PRAGMA wal_autocheckpoint=0")
+    conn.info.update(checkpoint_ms=0.0, max_checkpoint_ms=0.0)
     active.set()
     try:
         yield
     finally:
         active.clear()
+        conn.info.pop("checkpoint_ms")
+        conn.info.pop("max_checkpoint_ms")
         with conn.begin():
             conn.exec_driver_sql(f"PRAGMA wal_autocheckpoint={original}")
 
@@ -188,7 +196,7 @@ def next_limit(limit, ceiling, elapsed, *, floor=1000):
 
 
 def warm_alert_index(db, lo, hi):
-    # A new version can touch a different leaf of the fingerprint index for
+    # An existing key range can touch a different leaf of the fingerprint index for
     # every alert. Read those pages on the same connection before BEGIN
     # IMMEDIATE. The INSERT still performs the authoritative uniqueness check.
     db.run(
@@ -199,10 +207,33 @@ def warm_alert_index(db, lo, hi):
     ).scalar()
 
 
+def fresh_partition(db):
+    # Fast path only for a single never-published key range. Mixed sources
+    # and incremental writes to an existing range retain random-write limits.
+    first = db.run("SELECT fingerprint FROM new_alerts LIMIT 1").scalar()
+    if not first or len(first) != 82 or first[0] != "v" or first[17] != ":":
+        return False
+    prefix = first[:18]
+    bounds = (prefix, prefix + "g")  # digest characters are hexadecimal
+    return (
+        not db.run(
+            "SELECT 1 FROM alerts WHERE fingerprint>=? AND fingerprint<? LIMIT 1",
+            bounds,
+        ).first()
+        and not db.run(
+            "SELECT 1 FROM new_alerts WHERE fingerprint<? OR fingerprint>=? LIMIT 1",
+            bounds,
+        ).first()
+    )
+
+
 def write_batches(conn, base, after_commit):
     longest = {}
     for table in TABLES:
         large_index = table == "new_alerts" and base >= LARGE_ALERT_HISTORY
+        if large_index:
+            with unit(conn) as db:
+                large_index = not fresh_partition(db)
         ceiling = 3000 if table == "new_alerts" else 9000
         if large_index:
             ceiling = INDEXED_ALERT_BATCH

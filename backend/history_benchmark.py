@@ -13,7 +13,7 @@ from app.history import Search, search_entries
 from benchmark import peak_memory
 
 
-def populate(engine, size):
+def populate(engine, size, varied):
     with transaction(engine, True) as db:
         db.run("""INSERT INTO cases(title,owner,source,created_at)
                VALUES('History','Test','bench','2026-01-01')""")
@@ -26,10 +26,11 @@ def populate(engine, size):
                 SELECT 1,CASE WHEN n%100=0 THEN '任务' ELSE '笔记' END,
                 'Test','2026-01-01T00:00:00+00:00',
                 printf('调查记录 #%08d 核对证据',n)||
+                    CASE WHEN ? THEN char(19968+n%256,20224+n/256%256,20480+n/65536%256) ELSE '' END||
                     CASE WHEN n=? THEN ' 终端隔离复查' ELSE '' END,
                 CASE WHEN n%100=0 THEN json_object('target',printf('Task-%08d',n)) END
                 FROM seq""",
-                (start + 1, min(size, start + 5000), size // 2),
+                (start + 1, min(size, start + 5000), varied, size // 2),
             )
 
 
@@ -46,9 +47,9 @@ def timed_query(engine, repeats, query, expected, target=None):
     return round(median(samples), 2)
 
 
-def measure(engine, size, repeats):
+def measure(engine, size, repeats, varied=False):
     start = perf_counter()
-    populate(engine, size)
+    populate(engine, size, varied)
     seconds = perf_counter() - start
     with transaction(engine) as db:
         assert history_counts(db, 1)["entry_count"] == size
@@ -77,6 +78,7 @@ def measure(engine, size, repeats):
     return {
         "size": size,
         "indexed": indexed,
+        "varied": varied,
         "insert_s": round(seconds, 3),
         "database_mib": round(pages * page_size / 2**20, 2),
         "repeats": repeats,
@@ -86,11 +88,11 @@ def measure(engine, size, repeats):
     }
 
 
-def run(size, repeats):
+def run(size, repeats, varied=False):
     with TemporaryDirectory() as tmp:
         engine = database(Path(tmp))
         try:
-            return measure(engine, size, repeats)
+            return measure(engine, size, repeats, varied)
         finally:
             engine.dispose()
 
@@ -99,6 +101,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size", type=int, default=1_000_000)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--varied",
+        action="store_true",
+        help="Append three varying Han characters per note to exercise cache misses",
+    )
     args = parser.parse_args()
     if args.size < 100 or args.repeats < 1:
         parser.error("At least 100 rows and one repetition required")

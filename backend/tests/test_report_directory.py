@@ -8,7 +8,7 @@ from zipfile import ZipFile
 import pytest
 from test_timeline import create_case, sample
 
-from app import book, reports
+from app import book, reports, spool
 from app.db import transaction
 from case_benchmark import seed_history
 
@@ -46,7 +46,7 @@ def test_failed_render_closes_spool(client, monkeypatch):
         files.append(file)
         raise OSError("temporary disk full")
 
-    monkeypatch.setattr(reports.SpooledTemporaryFile, "write", fail)
+    monkeypatch.setattr(spool.SpooledTemporaryFile, "write", fail)
     with pytest.raises(OSError, match="temporary disk full"):
         client.get("/api/cases/1/report.zip")
     assert files[0].closed

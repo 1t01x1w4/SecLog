@@ -47,7 +47,7 @@ def checksum(engine):
     with transaction(engine) as db:
         for query in (
             "SELECT id,correlation,peers FROM events ORDER BY id",
-            "SELECT fingerprint,snapshot FROM alerts WHERE current=1 ORDER BY fingerprint",
+            "SELECT fingerprint,snapshot FROM public_alerts WHERE current=1 ORDER BY fingerprint",
         ):
             for row in db.run(query):
                 h.update(json.dumps(tuple(row), ensure_ascii=False).encode())

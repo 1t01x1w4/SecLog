@@ -7,7 +7,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from tempfile import SpooledTemporaryFile, TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 from time import perf_counter
 from zipfile import ZipFile
 
@@ -27,7 +27,8 @@ from app.db import database, transaction
 from app.evidence import rebuild_timeline
 from app.history import Search
 from app.ingest import HEADER
-from app.reports import EARLY_ROWS, SPOOL_LIMIT, chunks, render
+from app.reports import EARLY_ROWS, chunks, render
+from app.spool import MIB, OutputSpool, ReportSpace
 from app.streaming import LARGE_RECORDS
 from app.transfer import Transfer
 from benchmark import peak_memory
@@ -117,11 +118,39 @@ def verify_chapter(archive, key, count, pattern, start):
     return pages, groups if groups > 1 else 0
 
 
-def measure_bundle(engine, n, history):
+def parallel_bundles(engine, n, history, downloads):
+    space = ReportSpace.from_env()
+    start = perf_counter()
+    # Each request has its own connection and private output. Reader 0
+    # consumes immediately, the others pause until the render is complete.
+    with (
+        ThreadPoolExecutor(downloads) as readers,
+        ThreadPoolExecutor(downloads) as producers,
+    ):
+        futures = [
+            readers.submit(measure_bundle, engine, n, history, space, producers, i > 0)
+            for i in range(downloads)
+        ]
+        results = [f.result() for f in futures]
+    assert space.used == 0 and space.output == 0
+    assert space.peak <= space.limit and engine.pool.checkedout() == 0
+    return {
+        "bundle": results[0],
+        "paused_downloads": results[1:],
+        "export_space": {
+            "limit_mib": space.limit / MIB,
+            "peak_reserved_mib": space.peak / MIB,
+            "peak_output_reserved_mib": space.peak_output / MIB,
+            "remaining_reserved_mib": space.used / MIB,
+            "elapsed_with_validation_s": round(perf_counter() - start, 3),
+        },
+    }
+
+
+def measure_bundle(engine, n, history, space, pool, pause):
     start = perf_counter()
     with (
-        ThreadPoolExecutor(max_workers=1) as pool,
-        SpooledTemporaryFile(max_size=SPOOL_LIMIT) as spool,
+        closing(OutputSpool(space)) as spool,
         closing(Transfer(spool)) as transfer,
         TemporaryFile() as file,
     ):
@@ -138,6 +167,8 @@ def measure_bundle(engine, n, history):
         if early:
             assert f"{n} 条主事件".encode() in first
         file.write(first)
+        if pause:
+            transfer.job.result()
         for block in stream:
             file.write(block)
         elapsed = perf_counter() - start
@@ -164,6 +195,7 @@ def measure_bundle(engine, n, history):
                     files += parts
                     directories += groups
             assert len(archive.namelist()) == files + directories
+            assert archive.testzip() is None
     return {
         "seconds": elapsed,
         "first_block_ms": round(first_ms, 2),
@@ -220,7 +252,7 @@ def measure_history(engine, total):
     return times
 
 
-def run(root, n, engine, *, paged=False, history=0):
+def run(root, n, engine, *, paged=False, history=0, downloads=1):
     path = root / "case.csv"
     sample_file(path, n)
     start = perf_counter()
@@ -261,7 +293,7 @@ def run(root, n, engine, *, paged=False, history=0):
             seed_history(db, history)
         workbench = measure_history(engine, history + 1)
     if paged:
-        exports = {"bundle": measure_bundle(engine, n, history)}
+        exports = parallel_bundles(engine, n, history, downloads)
     else:
         with transaction(engine) as db:
             exports = {
@@ -295,7 +327,16 @@ if __name__ == "__main__":
         default=0,
         help="Add synthetic historical snapshots and notes to a paged export",
     )
+    parser.add_argument(
+        "--downloads",
+        type=int,
+        choices=range(1, 4),
+        default=1,
+        help="Parallel ZIP downloads, all but the first pause after the first block",
+    )
     args = parser.parse_args()
+    if args.downloads != 1 and not args.paged:
+        parser.error("--downloads requires --paged")
     if args.history and (not args.paged or not PAGE_SIZE <= args.history <= args.size):
         parser.error(
             f"--history requires --paged and {PAGE_SIZE} to size additional records"
@@ -308,7 +349,14 @@ if __name__ == "__main__":
         try:
             print(
                 json.dumps(
-                    run(root, args.size, engine, paged=args.paged, history=args.history)
+                    run(
+                        root,
+                        args.size,
+                        engine,
+                        paged=args.paged,
+                        history=args.history,
+                        downloads=args.downloads,
+                    )
                 )
             )
         finally:

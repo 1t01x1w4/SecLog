@@ -176,13 +176,24 @@ def save_alerts(db, source, incremental, counts, settings):
             "INSERT INTO retired SELECT id,rule FROM alerts WHERE source=? AND current=1",
             (source,),
         )
+    # The digest still identifies the alert publicly. A fixed-width prefix
+    # clusters a new rule version's writes on adjacent unique-index pages.
+    boundary = db.run(
+        "SELECT legacy_through FROM alert_layout WHERE slot=1"
+    ).scalar_one()
+    prefixes = {
+        rule: f"v{row['id']:016x}:" if row["id"] > boundary else ""
+        for rule, row in settings.items()
+    }
     pending = {}
     added = 0
     buffered = 0
     for span in db.run("SELECT * FROM plans ORDER BY stamp,trigger_id"):
         rule, group, _, trigger, _, _ = span
         counts[rule] += 1
-        fp = digest([settings[rule]["version"], source, rule, group, trigger])
+        fp = prefixes[rule] + digest(
+            [settings[rule]["version"], source, rule, group, trigger]
+        )
         start, signature, refs = snapshot(db, source, span)
         pending[fp, signature] = span, start, refs
         buffered += len(refs) if refs else BLOCK

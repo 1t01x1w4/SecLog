@@ -72,6 +72,11 @@ def staged_analysis(engine, job, analyze):
     with engine.connect() as conn:
         # TEMP tables are private to this physical connection. Discard on every exit.
         conn.detach()
+        # Bound the worker's caches independently of the request pool. Keep
+        # small staging tables off disk; large generations still spill to TEMP.
+        with conn.begin():
+            conn.exec_driver_sql("PRAGMA main.cache_size=-24576")
+            conn.exec_driver_sql("PRAGMA temp.cache_size=-8192")
         with managed_checkpoints(conn), build(conn, job, analyze) as prepared:
             yield prepared
 
@@ -100,12 +105,11 @@ def build(conn, job, analyze):
                 validate(db)
                 base = reserve(db, job)
             reserved = True
-            # Limit the larger index cache to the private writer after calculation.
-            with conn.begin():
-                conn.exec_driver_sql("PRAGMA cache_size=-24576")
             start = perf_counter()
             result["max_batch_ms"] = write_chunks(conn, base)
             result["write_ms"] = round((perf_counter() - start) * 1000, 2)
+            for name in ("checkpoint_ms", "max_checkpoint_ms"):
+                result[name] = round(conn.info[name], 2)
             result["generation"] = job["id"]
         elif original[2] and original[2].generation is not None:
             result["generation"] = original[2].generation

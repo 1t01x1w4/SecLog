@@ -87,7 +87,7 @@ def publish(engine, size, *, initial=False):
         assert result["counts"]["R02"] == size // 10
         assert result["added"] == size // 10
         assert not db.run("SELECT 1 FROM publication").first()
-    return job, result.get("max_batch_ms", {})
+    return job, result["max_batch_ms"], result
 
 
 def prepare(root, engine, size):
@@ -142,8 +142,14 @@ def client_loop(engine, writer, stop):
             stages = None
             if writer is not None:
                 stages = {
-                    "begin": round((entered - start) * 1000, 2),
-                    "primary": round((db.committed_at - entered) * 1000, 2),
+                    "queue": round(db.queue_seconds * 1000, 2),
+                    "checkout_and_begin": round(
+                        (entered - start - db.queue_seconds) * 1000, 2
+                    ),
+                    "statements": round(
+                        (db.committed_at - entered - db.commit_seconds) * 1000, 2
+                    ),
+                    "commit": round(db.commit_seconds * 1000, 2),
                     "archive_and_close": round((end - db.committed_at) * 1000, 2),
                 }
             timings.add(end - start, stages)
@@ -220,6 +226,8 @@ def exercise(
     peak_wal = 0
     reports = None
     max_batch = {}
+    checkpoints = Timings()
+    longest_checkpoint = 0
     with ThreadPoolExecutor(max_workers=writers + readers + 2) as pool:
         if report_seconds:
             ready = Event()
@@ -241,7 +249,11 @@ def exercise(
         ]
         try:
             while True:
-                job, batches = publish(engine, size)
+                job, batches, analysis = publish(engine, size)
+                checkpoints.add(analysis["checkpoint_ms"] / 1000)
+                longest_checkpoint = max(
+                    longest_checkpoint, analysis["max_checkpoint_ms"]
+                )
                 elapsed = perf_counter() - start
                 for table, duration in batches.items():
                     max_batch[table] = max(max_batch.get(table, 0), duration)
@@ -286,6 +298,8 @@ def exercise(
         "publications": job - 1,
         "publications_per_minute": round((job - 1) * 60 / elapsed, 2),
         "competing_db": disk,
+        "checkpoint_per_generation": checkpoints.result(),
+        "longest_checkpoint_ms": longest_checkpoint,
         "max_batch_ms": max_batch,
         "writes": writes,
         "publication_writes": combine(pairs[:writers], 1),

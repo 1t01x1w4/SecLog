@@ -19,6 +19,7 @@ from .db import database, transaction
 from .ingest import MAX_SIZE
 from .jobs import start_worker
 from .replica import Replica
+from .spool import ReportSpace
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,6 +28,7 @@ def create_app(root=None, *, archive_dir=None):
     @asynccontextmanager
     async def lifespan(app):
         app.state.root = root or Path(os.environ.get("SECLOG_DATA", ROOT / "var"))
+        app.state.report_space = ReportSpace.from_env()
         app.state.engine = database(app.state.root)
         # Queue bursts asynchronously before a sync dependency borrows a
         # thread and connection. Leave pool capacity for readers and jobs.

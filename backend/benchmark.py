@@ -124,7 +124,7 @@ def sample(n, scenario):
             with transaction(engine, False) as db:
                 checksum = hashlib.sha256()
                 for fingerprint, snapshot in db.run(
-                    "SELECT fingerprint,snapshot FROM alerts WHERE current=1 ORDER BY id"
+                    "SELECT fingerprint,snapshot FROM public_alerts WHERE current=1 ORDER BY id"
                 ):
                     checksum.update((fingerprint + snapshot).encode())
             return dict(

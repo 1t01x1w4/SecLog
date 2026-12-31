@@ -2,17 +2,21 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from io import BytesIO
 from threading import Event
 
 import pytest
 
 from app.db import transaction
+from app.spool import OutputSpool, ReportSpace
 from app.transfer import Transfer
 
 
 def test_late_failure_reaches_reader():
-    with ThreadPoolExecutor(1) as pool, closing(Transfer(BytesIO())) as transfer:
+    with (
+        ThreadPoolExecutor(1) as pool,
+        closing(OutputSpool(ReportSpace())) as file,
+        closing(Transfer(file)) as transfer,
+    ):
 
         def render():
             transfer.write(b"overview")
@@ -26,7 +30,7 @@ def test_late_failure_reaches_reader():
 
 def test_disconnect_joins_producer_before_file_cleanup():
     stopped = Event()
-    with ThreadPoolExecutor(1) as pool, BytesIO() as file:
+    with ThreadPoolExecutor(1) as pool, closing(OutputSpool(ReportSpace())) as file:
         with closing(Transfer(file)) as transfer:
 
             def render():
@@ -55,7 +59,7 @@ def test_cancelling_during_a_query_restores_the_connection(client):
 
 
 def test_closing_wakes_a_reader_waiting_for_the_next_block():
-    with ThreadPoolExecutor(2) as pool, BytesIO() as file:
+    with ThreadPoolExecutor(2) as pool, closing(OutputSpool(ReportSpace())) as file:
         with closing(Transfer(file)) as transfer:
 
             def render():
@@ -69,7 +73,11 @@ def test_closing_wakes_a_reader_waiting_for_the_next_block():
 
 
 def test_slow_reader_does_not_delay_completion():
-    with ThreadPoolExecutor(1) as pool, closing(Transfer(BytesIO())) as transfer:
+    with (
+        ThreadPoolExecutor(1) as pool,
+        closing(OutputSpool(ReportSpace())) as file,
+        closing(Transfer(file)) as transfer,
+    ):
         content = bytes(range(256)) * 2048
 
         def render():

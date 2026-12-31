@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from sqlalchemy import URL, create_engine, event
 from sqlalchemy.exc import OperationalError
 
-from .han import han_terms
+from .han import tokenizer
 from .ledger import Ledger
 
 
@@ -41,7 +41,7 @@ def database(root):
         record.info["ledger"] = ledger
         record.info["admission"] = admission
         record.info["checkpointing"] = checkpointing
-        conn.create_function("han_terms", 2, han_terms, deterministic=True)
+        conn.create_function("han_terms", 2, tokenizer(), deterministic=True)
         conn.execute("PRAGMA foreign_keys=ON")
         # Keep more index pages hot during large imports without relaxing durability.
         conn.execute("PRAGMA cache_size=-8192")
@@ -196,15 +196,23 @@ def begin_write(conn, wait):
 def unit(conn, write=False, *, wait_for_writer=False):
     gate = conn.info.get("admission") if write else None
     turn = gate.turn(None if wait_for_writer else 60) if gate else nullcontext()
-    with turn, conn.begin():
-        if write:
-            begin_write(conn, wait_for_writer)
-        else:
-            conn.exec_driver_sql("BEGIN")
-        db = Store(conn)
-        yield db
+    queued = perf_counter()
+    with turn:
+        admitted = perf_counter()
+        with conn.begin():
+            if write:
+                begin_write(conn, wait_for_writer)
+            else:
+                conn.exec_driver_sql("BEGIN")
+            db = Store(conn)
+            yield db
+            if db.audit_pending:
+                committing = perf_counter()
+        if db.audit_pending:
+            db.committed_at = perf_counter()
+            db.queue_seconds = admitted - queued
+            db.commit_seconds = db.committed_at - committing
     if db.audit_pending:
-        db.committed_at = perf_counter()
         try:
             # Let a short burst share one durable archive commit. Never wait
             # indefinitely for a quiet queue or block the next main writer.
@@ -225,6 +233,7 @@ class Store:
         self.ledger = conn.info.get("ledger")
         self.audit_pending = 0
         self.committed_at = None
+        self.queue_seconds = self.commit_seconds = 0.0
         self.staged = False
         self._gate = conn.info.get("admission")
 

@@ -133,7 +133,12 @@ def test_checkpoint_during_publication(client, monkeypatch, fail):
     original_checkpoint = generations.checkpoint
 
     def check(worker):
+        with worker.begin():
+            assert worker.exec_driver_sql("PRAGMA main.cache_size").scalar() == -24576
+            assert worker.exec_driver_sql("PRAGMA temp.cache_size").scalar() == -8192
+            assert worker.exec_driver_sql("PRAGMA temp_store").scalar() == 1
         with engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA main.cache_size").scalar() == -8192
             assert conn.info["checkpointing"].is_set()
             seen.append(conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar())
         if fail:

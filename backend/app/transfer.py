@@ -32,7 +32,6 @@ class Transfer:
 
     def write(self, block):
         with self.changed:
-            self.file.seek(self.size)
             self.file.write(block)
             self.size += len(block)
             self.changed.notify_all()
@@ -58,7 +57,6 @@ class Transfer:
                     # Propagate late errors instead of completing a truncated stream.
                     self.job.result()
                     return
-                self.file.seek(offset)
                 data = self.file.read(min(self.size - offset, CHUNK_BYTES))
                 if not data:
                     raise OSError("Short report spool read")

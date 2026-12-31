@@ -5,6 +5,9 @@ services:
       - "127.0.0.1:8765:8000"
     volumes:
       - seclog-data:/data
+    environment:
+      SECLOG_REPORT_TEMP_MIB: "${SECLOG_REPORT_TEMP_MIB:-2048}"
+      SECLOG_REPORT_RESERVE_MIB: "${SECLOG_REPORT_RESERVE_MIB:-256}"
     read_only: true
     tmpfs:
       - /tmp:size=96m,mode=1777
