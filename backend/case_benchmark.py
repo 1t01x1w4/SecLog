@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from tempfile import SpooledTemporaryFile, TemporaryDirectory, TemporaryFile
 from time import perf_counter
@@ -25,8 +27,9 @@ from app.db import database, transaction
 from app.evidence import rebuild_timeline
 from app.history import Search
 from app.ingest import HEADER
-from app.reports import SPOOL_LIMIT, chunks, prepare_download
+from app.reports import EARLY_ROWS, SPOOL_LIMIT, chunks, render
 from app.streaming import LARGE_RECORDS
+from app.transfer import Transfer
 from benchmark import peak_memory
 
 
@@ -116,10 +119,25 @@ def verify_chapter(archive, key, count, pattern, start):
 
 def measure_bundle(engine, n, history):
     start = perf_counter()
-    with SpooledTemporaryFile(max_size=SPOOL_LIMIT) as spool, TemporaryFile() as file:
-        with transaction(engine) as db:
-            stream = prepare_download(spool, chunks(db, get_case(db, 1), paged=True))
-        prepared = perf_counter() - start
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        SpooledTemporaryFile(max_size=SPOOL_LIMIT) as spool,
+        closing(Transfer(spool)) as transfer,
+        TemporaryFile() as file,
+    ):
+
+        def produce():
+            with transaction(engine) as db:
+                return render(transfer, db, get_case(db, 1), paged=True)
+
+        stream = transfer.start(pool, produce)
+        first = next(stream)
+        first_ms = (perf_counter() - start) * 1000
+        assert first.startswith(b"PK")
+        early = max(n, history + 1) >= EARLY_ROWS
+        if early:
+            assert f"{n} 条主事件".encode() in first
+        file.write(first)
         for block in stream:
             file.write(block)
         elapsed = perf_counter() - start
@@ -128,7 +146,13 @@ def measure_bundle(engine, n, history):
             pages, directories = verify_chapter(
                 archive, "events", n, rb">E([0-9]{7})<br>", 0
             )
-            files = pages + 1
+            files = pages + 1 + int(early)
+            if early:
+                assert archive.namelist()[0] == "overview.txt"
+                overview = archive.read("overview.txt").decode()
+                assert (
+                    f"{history + 1} 条调查记录" in overview and "index.html" in overview
+                )
             if history:
                 for key, pattern in (
                     ("alerts", rb"<strong>#([0-9]+) "),
@@ -142,7 +166,8 @@ def measure_bundle(engine, n, history):
             assert len(archive.namelist()) == files + directories
     return {
         "seconds": elapsed,
-        "prepared_s": prepared,
+        "first_block_ms": round(first_ms, 2),
+        "first_block_bytes": len(first),
         "bytes": length,
         "pages": pages,
         "rows": n,

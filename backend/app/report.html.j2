@@ -1,9 +1,6 @@
-<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+{% if not early|default(false) %}
+{% include "report_start.html.j2" %}
+{% endif %}
 {% set number = "IR-%03d"|format(c.id) %}
 <title>{% if chapter is defined and chapter %}{{ chapter.title }} · {% if directory is defined %}目录 {{ directory }}{% else %}第 {{ page }} 页{% endif %} · {% endif %}{{ number }} · {{ redact(c.title) }} · SecLog</title>
 <style>

@@ -2,6 +2,7 @@
 
 import re
 from io import BytesIO
+from threading import Event
 from zipfile import ZipFile
 
 import pytest
@@ -49,6 +50,45 @@ def test_failed_render_closes_spool(client, monkeypatch):
     with pytest.raises(OSError, match="temporary disk full"):
         client.get("/api/cases/1/report.zip")
     assert files[0].closed
+
+
+@pytest.mark.parametrize("ext", ["zip", "html", "md"])
+def test_overview_reaches_http_before_redaction(client, monkeypatch, ext):
+    create_case(client, sample(5))
+    first = Event()
+    sent = []
+    summarize = reports.summarize
+    stream_response = reports.StreamingResponse.stream_response
+
+    def pause(*args):
+        assert first.wait(5), "no body until after the full redaction pass"
+        return summarize(*args)
+
+    async def capture(response, send):
+        async def observe(message):
+            await send(message)
+            if message.get("body") and not sent:
+                sent.append(message["body"])
+                first.set()
+
+        await stream_response(response, observe)
+
+    monkeypatch.setattr(reports, "EARLY_ROWS", 5)
+    monkeypatch.setattr(reports, "SPOOL_LIMIT", 1)
+    monkeypatch.setattr(reports, "summarize", pause)
+    monkeypatch.setattr(reports.StreamingResponse, "stream_response", capture)
+    response = client.get(f"/api/cases/1/report.{ext}").raise_for_status()
+    assert "IR-001 共 5 条主事件".encode() in sent[0]
+    assert b"OBJ-4201" not in sent[0] and b"bench-user" not in response.content
+    if ext == "zip":
+        with ZipFile(BytesIO(response.content)) as archive:
+            assert archive.namelist()[0] == "overview.txt"
+            assert "1 条调查记录" in archive.read("overview.txt").decode()
+            assert archive.testzip() is None
+            assert b"E00004" in archive.read("events-1.html")
+    else:
+        assert "E00004" in response.text
+        assert response.text.count("<!doctype html>") == (1 if ext == "html" else 0)
 
 
 def test_history_pagination_and_links(client, monkeypatch):

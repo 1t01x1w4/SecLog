@@ -1,4 +1,8 @@
+{% if early|default(false) %}
+## {{ redact(c.title) }}
+{% else %}
 # IR-{{ "%03d"|format(c.id) }} · {{ redact(c.title) }}
+{% endif %}
 
 **模拟演练 · {{ c.status }} · 负责人 {{ redact(c.owner) }}**
 

@@ -9,10 +9,13 @@ from .db import unit
 
 BATCH = 3000
 CHECKPOINT_INTERVAL = 4
+INDEXED_CHECKPOINT_ROWS = 512
 FOREGROUND_GRACE = 0.040
 PINNED_FRAMES = 16_384
 LARGE_ALERT_HISTORY = 50_000
-INDEXED_ALERT_BATCH = 256
+INDEXED_ALERT_BATCH = 768
+INDEXED_START = 256
+NORMAL_GRACE = 0.008
 TABLES = ("projections", "retired", "revived", "new_alerts", "new_refs")
 ALERT_FIELDS = "source,rule,version,group_key,start_at,end_at,trigger_id,triggered_at,severity,fingerprint,snapshot"
 
@@ -144,22 +147,30 @@ def managed_checkpoints(conn):
 
 
 def write_chunks(conn, base):
-    lag = 0
+    lag = indexed = 0
     backlog = checkpoint(conn)
     gate = conn.info["admission"]
 
-    def schedule():
-        nonlocal lag, backlog
+    def schedule(indexed_rows):
+        nonlocal lag, backlog, indexed
         # Bound foreground preference, even with a continuous stream of edits.
-        if backlog >= PINNED_FRAMES and gate.under_pressure():
-            # Let the disk drain even when a burst just ended.
-            sleep(2 * FOREGROUND_GRACE)
-        gate.quiet.wait(timeout=FOREGROUND_GRACE)
+        pressure = gate.under_pressure()
+        delay = gate.publisher_delay()
+        if backlog >= PINNED_FRAMES and pressure:
+            delay = max(delay, 2 * FOREGROUND_GRACE)
+        if delay:
+            sleep(delay)
+        grace = FOREGROUND_GRACE if pressure else NORMAL_GRACE
         lag += 1
-        if lag == CHECKPOINT_INTERVAL:
-            backlog = checkpoint(conn)
+        indexed += indexed_rows
+        # Random index leaves cost far more I/O than sequential inserts.
+        # Keep the backfill small and give the archive a chance to finish
+        # first. Neither waiting nor checkpointing holds a writer ticket.
+        if lag >= CHECKPOINT_INTERVAL or indexed >= INDEXED_CHECKPOINT_ROWS:
             gate.quiet.wait(timeout=FOREGROUND_GRACE)
-            lag = 0
+            backlog = checkpoint(conn)
+            lag = indexed = 0
+        gate.quiet.wait(timeout=grace)
 
     longest = write_batches(conn, base, schedule)
     if lag:
@@ -167,10 +178,10 @@ def write_chunks(conn, base):
     return longest
 
 
-def next_limit(limit, ceiling, elapsed):
+def next_limit(limit, ceiling, elapsed, *, floor=1000):
     """Use the complete writer turn, including the SQLite commit, as feedback."""
     if elapsed > 0.026:
-        return max(min(BATCH, 1000, ceiling), limit // 2)
+        return max(min(BATCH, floor, ceiling), limit // 2)
     if elapsed < 0.012:
         return min(ceiling, limit + max(1, limit // 2))
     return limit
@@ -195,7 +206,9 @@ def write_batches(conn, base, after_commit):
         ceiling = 3000 if table == "new_alerts" else 9000
         if large_index:
             ceiling = INDEXED_ALERT_BATCH
-        limit = min(BATCH, ceiling)
+        limit = (
+            min(BATCH, ceiling, INDEXED_START) if large_index else min(BATCH, ceiling)
+        )
         lo = 0
         while True:
             # Scan the private table outside the writer lock.
@@ -226,9 +239,17 @@ def write_batches(conn, base, after_commit):
                     )
             elapsed = perf_counter() - start
             longest[table] = max(longest.get(table, 0), round(elapsed * 1000, 2))
-            limit = next_limit(limit, ceiling, elapsed)
+            limit = next_limit(
+                limit, ceiling, elapsed, floor=128 if large_index else 1000
+            )
+            if large_index:
+                gate = conn.info["admission"]
+                if gate.under_pressure():
+                    limit = min(limit, INDEXED_START)
+                elif not gate.quiet.is_set():
+                    limit = min(limit, INDEXED_START + INDEXED_START // 2)
+            after_commit(hi - lo if large_index else 0)
             lo = hi
-            after_commit()
     return longest
 
 

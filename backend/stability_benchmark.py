@@ -22,6 +22,7 @@ from app.jobs import run_job
 from app.operations import Settings, update_rule
 from app.policy import policies
 from benchmark import peak_memory
+from disk_probe import compete
 from report_probe import report_loop
 from scale import load
 
@@ -200,7 +201,17 @@ def verify(engine, size, writes, job):
         return result["count"]
 
 
-def exercise(root, engine, size, seconds, writers, readers, report_seconds, pin_report):
+def exercise(
+    root,
+    engine,
+    size,
+    seconds,
+    writers,
+    readers,
+    report_seconds,
+    pin_report,
+    disk_mib_s=0,
+):
     prepare(root, engine, size)
     stop = Event()
     process = psutil.Process()
@@ -209,7 +220,7 @@ def exercise(root, engine, size, seconds, writers, readers, report_seconds, pin_
     peak_wal = 0
     reports = None
     max_batch = {}
-    with ThreadPoolExecutor(max_workers=writers + readers + 1) as pool:
+    with ThreadPoolExecutor(max_workers=writers + readers + 2) as pool:
         if report_seconds:
             ready = Event()
             reports = pool.submit(
@@ -219,6 +230,11 @@ def exercise(root, engine, size, seconds, writers, readers, report_seconds, pin_
                 stop.set()
                 raise TimeoutError("Report did not start")
         start = perf_counter()
+        pressure = (
+            pool.submit(compete, root / "competing.db", disk_mib_s, stop)
+            if disk_mib_s
+            else None
+        )
         tasks = [
             pool.submit(client_loop, engine, i if i < writers else None, stop)
             for i in range(writers + readers)
@@ -250,6 +266,7 @@ def exercise(root, engine, size, seconds, writers, readers, report_seconds, pin_
         finally:
             stop.set()
         pairs = [task.result() for task in tasks]
+        disk = pressure.result() if pressure else None
         results = reports.result() if reports else None
         if results:
             assert results["overlapping_publications"] and results["overlapping_edits"]
@@ -267,6 +284,8 @@ def exercise(root, engine, size, seconds, writers, readers, report_seconds, pin_
         "writers": writers,
         "readers": readers,
         "publications": job - 1,
+        "publications_per_minute": round((job - 1) * 60 / elapsed, 2),
+        "competing_db": disk,
         "max_batch_ms": max_batch,
         "writes": writes,
         "publication_writes": combine(pairs[:writers], 1),
@@ -281,7 +300,9 @@ def exercise(root, engine, size, seconds, writers, readers, report_seconds, pin_
     }
 
 
-def run(size, seconds, writers, readers, report_seconds=0, pin_report=False):
+def run(
+    size, seconds, writers, readers, report_seconds=0, pin_report=False, disk_mib_s=0
+):
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         engine = database(root)
@@ -295,6 +316,7 @@ def run(size, seconds, writers, readers, report_seconds=0, pin_report=False):
                 readers,
                 report_seconds,
                 pin_report,
+                disk_mib_s,
             )
         finally:
             engine.dispose()
@@ -317,7 +339,15 @@ if __name__ == "__main__":
         action="store_true",
         help="Control: retain the read snapshot while the client pauses",
     )
+    parser.add_argument(
+        "--disk-mib-s",
+        type=int,
+        default=0,
+        help="Competing SQLite payload MiB/s (0 disables)",
+    )
     args = parser.parse_args()
+    if not 0 <= args.disk_mib_s <= 64:
+        parser.error("Competing write rate must be between 0 and 64 MiB/s")
     if args.pin_report and not args.report_seconds:
         parser.error("--pin-report requires --report-seconds")
     if not 0 <= args.report_seconds <= args.seconds:

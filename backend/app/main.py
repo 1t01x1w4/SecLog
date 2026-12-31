@@ -1,6 +1,7 @@
 import asyncio
 import os
 import secrets
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -50,10 +51,14 @@ def create_app(root=None, *, archive_dir=None):
         if app.state.setup:
             print("SecLog · 首次初始化码 / setup code", app.state.setup, flush=True)
         app.state.worker = start_worker(app.state.engine)
+        app.state.exports = ThreadPoolExecutor(
+            max_workers=3, thread_name_prefix="report"
+        )
         app.state.replica.start()
         try:
             yield
         finally:
+            await run_in_threadpool(app.state.exports.shutdown)
             await run_in_threadpool(app.state.worker.shutdown)
             await run_in_threadpool(app.state.replica.close)
             app.state.engine.dispose()

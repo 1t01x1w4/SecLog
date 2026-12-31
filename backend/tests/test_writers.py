@@ -26,6 +26,31 @@ def test_pressure_pacing_needs_an_active_request_and_expires(monkeypatch):
         assert not gate.under_pressure()
 
 
+def test_pacing_detects_a_stalled_turn_before_first_completion(monkeypatch):
+    gate = WriterQueue()
+    clock = [1.0]
+    monkeypatch.setattr("app.db.perf_counter", lambda: clock[0])
+    with gate.foreground(), gate.turn():
+        assert not gate.under_pressure()
+        clock[0] += 0.2
+        assert gate.under_pressure()
+    assert not gate.under_pressure()
+
+
+def test_stalled_burst_shares_a_bounded_publisher_delay(monkeypatch):
+    gate = WriterQueue()
+    clock = [1.0]
+    monkeypatch.setattr("app.db.perf_counter", lambda: clock[0])
+    with gate.foreground(), gate.foreground():
+        clock[0] += 0.55
+    assert gate.quiet.is_set()
+    assert gate.publisher_delay() == pytest.approx(0.2)
+    clock[0] += 0.1
+    assert gate.publisher_delay() == pytest.approx(0.1)
+    clock[0] += 1
+    assert gate.publisher_delay() == 0
+
+
 def test_timeout_removes_only_the_waiting_ticket():
     gate = WriterQueue()
     with gate.turn():
@@ -35,6 +60,41 @@ def test_timeout_removes_only_the_waiting_ticket():
         assert len(gate.queue) == 1
     with gate.turn(0):
         assert len(gate.queue) == 1
+
+
+def test_burst_fence_does_not_wait_for_later_arrivals():
+    gate = WriterQueue()
+    waiting, held, release = Event(), Event(), Event()
+
+    def later():
+        with gate.turn():
+            held.set()
+            assert release.wait(5)
+
+    with ThreadPoolExecutor(2) as pool:
+        with gate.turn():
+            done = gate.queue[-1].done
+            wait = done.wait
+
+            def observed(timeout):
+                waiting.set()
+                return wait(timeout)
+
+            done.wait = observed
+            fence = pool.submit(gate.drain_burst, 5)
+            assert waiting.wait(2)
+            arrival = pool.submit(later)
+            end = monotonic() + 3
+            while len(gate.queue) < 2:
+                assert monotonic() < end
+                sleep(0.005)
+        try:
+            assert held.wait(2)
+            fence.result(timeout=1)
+        finally:
+            release.set()
+        arrival.result()
+    assert gate.idle.is_set()
 
 
 def test_writer_rollback_preserves_fifo_and_readers(client):

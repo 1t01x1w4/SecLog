@@ -237,12 +237,39 @@ def test_pacing_requires_both_backlog_and_foreground_pressure(
     with client.app.state.engine.connect() as conn:
         gate = conn.info["admission"]
     monkeypatch.setattr(gate, "under_pressure", lambda: pressure)
+    monkeypatch.setattr(gate, "publisher_delay", lambda: 0)
     assert wait(client, submit(client))["state"] == "done"
     assert bool(pauses) is expected
     assert all(t == 2 * generations.FOREGROUND_GRACE for t in pauses)
 
 
+def test_checkpoint_budget_counts_only_indexed_rows(client, monkeypatch):
+    checkpoints = []
+    batches = [0, 256, 256, 0, 0, 0, 0, 512, 128]
+    progress = []
+
+    def record(worker):
+        assert worker.info["admission"].idle.is_set()
+        checkpoints.append(len(progress))
+        return 0
+
+    def write(worker, base, after_commit):
+        for rows in batches:
+            progress.append(rows)
+            after_commit(rows)
+        return {}
+
+    monkeypatch.setattr(generations, "checkpoint", record)
+    monkeypatch.setattr(generations, "write_batches", write)
+    with client.app.state.engine.connect() as worker:
+        generations.write_chunks(worker, 0)
+    assert checkpoints == [0, 3, 7, 8, 9]
+
+
 def test_commit_cost_limits_batch_growth():
+    assert generations.next_limit(256, 768, 0.050, floor=128) == 128
+    assert generations.next_limit(128, 768, 0.050, floor=128) == 128
+    assert generations.next_limit(256, 768, 0.005, floor=128) == 384
     assert generations.next_limit(3000, 9000, 0.050) == 1500
     assert generations.next_limit(1000, 9000, 0.050) == 1000
     assert generations.next_limit(3000, 9000, 0.020) == 3000

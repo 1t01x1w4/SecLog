@@ -59,6 +59,10 @@ def measure(engine, size, repeats):
         page_size = db.run("PRAGMA page_size").scalar()
     last_task = size // 100 * 100
     queries = {
+        "single": (Search(q="隔"), 1, size // 2),
+        "pair": (Search(q="隔离"), 1, size // 2),
+        "absent_pair": (Search(q="处置"), 0),
+        "dense_pair": (Search(q="调查"), size, size),
         "chinese": (Search(q="隔离复查"), 1, size // 2),
         "task": (
             Search(q=f"TASK-{last_task:08d}", kind="任务", author="Test"),

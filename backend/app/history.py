@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .case_access import get_case
+from .han import short_han
 
 HISTORY_SIZE = 25
 Id = Annotated[int, Field(ge=1, le=9223372036854775807)]
@@ -48,6 +49,7 @@ class Selection:
     where: str
     params: tuple
     unfiltered: bool
+    exact_posting: str | None
 
 
 def has_index(db):
@@ -78,6 +80,7 @@ def conditions(db, cid, source, query):
     table, key = "case_entries ce", "ce.id"
     clauses = ["ce.case_id=?"]
     params = [cid]
+    exact_posting = None
 
     def add(sql, value):
         clauses.append(sql)
@@ -103,25 +106,41 @@ def conditions(db, cid, source, query):
         )
         params.extend((source, query.source_event_id))
     if query.q:
+        short = short_han(query.q)
         if (
-            len(query.q) >= 3
+            (short or len(query.q) >= 3)
             and has_index(db)
-            and not (len(clauses) == 1 and dense_term(db, cid, query.q))
+            and (short or len(clauses) > 1 or not dense_term(db, cid, query.q))
         ):
             # Drive the join from the ordered postings, including cursor seeks.
             # Bind a quoted phrase, never user-supplied FTS operators. Fold
             # ASCII only, as in the exact check below. JSON preserves NULs.
-            table = "entry_fts CROSS JOIN case_entries ce ON ce.id=entry_fts.rowid"
-            key = "entry_fts.rowid"
-            phrase = json.dumps(query.q, ensure_ascii=False)[1:-1].replace('"', '""')
-            add("entry_fts MATCH lower(?)", f'scope:"[{cid}]" body:"{phrase}"')
+            if short:
+                table = "entry_han CROSS JOIN case_entries ce ON ce.id=entry_han.rowid"
+                key = "entry_han.rowid"
+                posting = f'"{cid}x{query.q}"'
+                if len(clauses) == 1:
+                    exact_posting = posting
+                add("entry_han MATCH ?", posting)
+            else:
+                table = "entry_fts CROSS JOIN case_entries ce ON ce.id=entry_fts.rowid"
+                key = "entry_fts.rowid"
+                phrase = json.dumps(query.q, ensure_ascii=False)[1:-1].replace(
+                    '"', '""'
+                )
+                add("entry_fts MATCH lower(?)", f'scope:"[{cid}]" body:"{phrase}"')
         # Check candidates against separate values, never across field boundaries.
         clauses.append("""(instr(lower(ce.content),lower(?))>0 OR
             (ce.task IS NOT NULL AND EXISTS(SELECT 1 FROM json_each(ce.task)
             WHERE instr(lower(value),lower(?))>0)))""")
         params.extend((query.q, query.q))
     return Selection(
-        table, key, " AND ".join(clauses), tuple(params), len(clauses) == 1
+        table,
+        key,
+        " AND ".join(clauses),
+        tuple(params),
+        len(clauses) == 1,
+        exact_posting,
     )
 
 
@@ -148,6 +167,24 @@ def start_page(db, selection, query):
         ).first()
         newer = db.run(
             "SELECT count(*) FROM case_entries WHERE case_id=? AND id>?", (*params, key)
+        ).scalar()
+    elif selection.exact_posting:
+        # Each case-prefixed Han token occurs once per matching row and never
+        # spans two fields. Only an otherwise unfiltered count can skip the join.
+        # Hydration below always rechecks case membership and literal values.
+        match = (selection.exact_posting,)
+        total = db.run(
+            "SELECT count(*) FROM entry_han WHERE entry_han MATCH ?", match
+        ).scalar()
+        if not key:
+            return total, 1, None
+        found = db.run(
+            f"SELECT 1 FROM {table} WHERE {where} AND {selection.key}=?",
+            (*params, key),
+        ).first()
+        newer = db.run(
+            "SELECT count(*) FROM entry_han WHERE entry_han MATCH ? AND rowid>?",
+            (*match, key),
         ).scalar()
     elif key:
         total, newer, found = db.run(

@@ -1,6 +1,6 @@
 import re
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from typing import Annotated, BinaryIO
@@ -10,12 +10,13 @@ from fastapi.responses import Response, StreamingResponse
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 
 from .access import audit
-from .book import bundle
+from .book import bundle, volumes
 from .case_access import get_case
 from .cases import case_info, history_counts
 from .db import transaction
-from .evidence import DB, case_total
+from .evidence import case_total, session
 from .report_data import formatters, main_rows, summarize, windows_rows
+from .transfer import CHUNK_BYTES, Transfer
 
 SECTIONS = (
     ("推断与影响", ("研判", "影响")),
@@ -54,7 +55,7 @@ env = Environment(
 env.filters["safe_text"] = clean
 
 
-CHUNK_BYTES = 64 * 1024
+EARLY_ROWS = 4096
 PREVIEW_SIZE = 50
 SPOOL_LIMIT = 1024 * 1024
 
@@ -70,7 +71,7 @@ ReportFile = Annotated[BinaryIO, Depends(report_file, scope="request")]
 
 
 def prepare_download(file, blocks):
-    # Finish a consistent render within the function-scoped DB transaction.
+    # Finish small reports inside the producer's transaction.
     # A slow client can then consume the file without pinning any WAL frames.
     # Close the render generator on the same thread even if the spool fills.
     with closing(blocks):
@@ -80,28 +81,65 @@ def prepare_download(file, blocks):
     return iter(lambda: file.read(CHUNK_BYTES), b"")
 
 
-def chunks(db, case, *, html=False, paged=False):
-    html = html or paged
+def delivery(file: ReportFile):
+    with closing(Transfer(file)) as transfer:
+        yield transfer
+
+
+Delivery = Annotated[Transfer, Depends(delivery, scope="request")]
+
+
+def chunks(db, case, *, html=False, paged=False, overview=None):
     cid = case["id"]
-    total = case_total(db, cid)
-    template = env.get_template("report.html.j2" if html else "report.md.j2")
-    # An empty SQLite filename opens a disposable private database for the render.
-    with closing(sqlite3.connect("")) as scratch:
-        lengths, summary = summarize(db, cid, scratch)
-        context = dict(
-            sections=SECTIONS,
-            c=case,
-            total=total,
-            events=main_rows(db, cid),
-            windows_rows=windows_rows(db, cid) if summary["windows"] else (),
-            states={"matched": "请求级匹配", "candidate": "候选", "conflict": "冲突"},
-            **summary,
-            **formatters(scratch, lengths, plain if html else clean),
+
+    def pages():
+        template = env.get_template(
+            "report.html.j2" if html or paged else "report.md.j2"
         )
+        # Begin the full redaction pass only after the numeric overview.
+        with closing(sqlite3.connect("")) as scratch, ExitStack() as cursors:
+            lengths, summary = summarize(db, cid, scratch)
+            # A disconnected client may stop mid-page, before SQLite has
+            # exhausted these results. Finalize them before returning the DB.
+            events = cursors.enter_context(closing(main_rows(db, cid)))
+            windows = ()
+            if summary["windows"]:
+                windows = cursors.enter_context(closing(windows_rows(db, cid)))
+            context = dict(
+                sections=SECTIONS,
+                c=case if paged or "entries" in case else case_info(db, cid),
+                total=case_total(db, cid),
+                events=events,
+                windows_rows=windows,
+                states={
+                    "matched": "请求级匹配",
+                    "candidate": "候选",
+                    "conflict": "冲突",
+                },
+                early=bool(overview and not paged),
+                **summary,
+                **formatters(scratch, lengths, plain if html or paged else clean),
+            )
+            if paged:
+                yield from volumes(db, template, context)
+            else:
+                yield None, template.generate(**context)
+
+    with closing(pages()) as documents:
         if paged:
-            yield from bundle(db, template, context, encode)
-        else:
-            yield from encode(template.generate(**context))
+            yield from bundle(documents, encode, overview)
+            return
+        if overview:
+            if html:
+                yield (
+                    env.get_template("report_start.html.j2")
+                    .render(description=overview)
+                    .encode()
+                )
+            else:
+                yield f"# IR-{cid:03} · 调查报告\n\n{overview}\n\n".encode()
+        for _, tokens in documents:
+            yield from encode(tokens)
 
 
 def encode(tokens):
@@ -115,24 +153,55 @@ def encode(tokens):
         yield bytes(buffer)
 
 
-def paged_report(cid: int, db: DB, request: Request, file: ReportFile):
-    case = report_case(cid, db, request)
+def render(transfer, db, case, *, html=False, paged=False):
+    cid = case["id"]
+    total = case_total(db, cid)
+    counts = history_counts(db, cid)
+    if max(total, *counts.values()) < EARLY_ROWS:
+        return prepare_download(transfer.file, chunks(db, case, html=html, paged=paged))
+
+    # Before redaction, only numeric fields and fixed instructions may be released.
+    overview = (
+        f"IR-{cid:03} 共 {total} 条主事件，{counts['alert_count']} 条告警，"
+        f"{counts['entry_count']} 条调查记录。"
+    )
+    if paged:
+        overview += "\n解压全部文件后，打开 index.html 查阅目录和完整报告。\n"
+    with (
+        db.interrupt_on(transfer.cancelled),
+        closing(chunks(db, case, html=html, paged=paged, overview=overview)) as blocks,
+    ):
+        for block in blocks:
+            if transfer.cancelled.is_set():
+                return
+            transfer.write(block)
+
+
+def download(cid, request, transfer, ext, *, preview=False):
+    def produce():
+        # Authorization and the entire render share a single worker-owned snapshot.
+        with contextmanager(session)(request) as db:
+            case = report_case(cid, db, request, preview)
+            if preview and (response := preview_report(cid, db)):
+                return response
+            return render(transfer, db, case, html=ext == "html", paged=ext == "zip")
+
+    stream = transfer.start(request.app.state.exports, produce)
+    if isinstance(stream, Response):
+        return stream
     return StreamingResponse(
-        prepare_download(file, chunks(db, case, paged=True)),
-        media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="IR-{cid:03}.zip"'},
+        transfer.http_body(stream) if transfer.size else stream,
+        media_type={
+            "zip": "application/zip",
+            "html": "text/html",
+            "md": "text/markdown",
+        }[ext],
+        headers={"Content-Disposition": f'attachment; filename="IR-{cid:03}.{ext}"'},
     )
 
 
-def download(file, db, case, *, html=False):
-    ext = "html" if html else "md"
-    return StreamingResponse(
-        prepare_download(file, chunks(db, case_info(db, case["id"]), html=html)),
-        media_type="text/html" if html else "text/markdown",
-        headers={
-            "Content-Disposition": f'attachment; filename="IR-{case["id"]:03}.{ext}"'
-        },
-    )
+def paged_report(cid: int, request: Request, transfer: Delivery):
+    return download(cid, request, transfer, "zip")
 
 
 def report_case(cid, db, request, preview=False):
@@ -147,14 +216,15 @@ def report_case(cid, db, request, preview=False):
     return case
 
 
-def html_report(cid: int, db: DB, request: Request, file: ReportFile):
-    return download(file, db, report_case(cid, db, request), html=True)
+def html_report(cid: int, request: Request, transfer: Delivery):
+    return download(cid, request, transfer, "html")
 
 
-def report(cid: int, db: DB, request: Request, file: ReportFile, preview: bool = False):
-    case = report_case(cid, db, request, preview)
-    if not preview:
-        return download(file, db, case)
+def report(cid: int, request: Request, transfer: Delivery, preview: bool = False):
+    return download(cid, request, transfer, "md", preview=preview)
+
+
+def preview_report(cid, db):
     counts = history_counts(db, cid)
     total = case_total(db, cid)
     if max(total, *counts.values()) > PREVIEW_SIZE:
@@ -177,4 +247,3 @@ def report(cid: int, db: DB, request: Request, file: ReportFile, preview: bool =
                 f"| {e['occurred_at_utc']} | {clean(e['source_event_id'])} | {e['role']} | {e['action']} {e['outcome']} | {e['import_id']} / {e['row_no']} |"
             )
         return Response("\n".join(lines), media_type="text/markdown")
-    return download(file, db, case)

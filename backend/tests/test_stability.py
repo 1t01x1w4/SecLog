@@ -26,7 +26,8 @@ def test_slow_writes_are_counted_across_clients():
 
 
 @pytest.mark.parametrize("pinned", [True, False])
-def test_report_preserves_a_snapshot_across_publications(pinned):
+def test_report_preserves_a_snapshot_across_publications(pinned, monkeypatch):
+    monkeypatch.setattr("app.reports.EARLY_ROWS", 1)
     result = run(200, 2, 2, 1, report_seconds=2, pin_report=pinned)
     reports = result["reports"]
     assert reports["pinned"] is pinned
@@ -41,7 +42,9 @@ def test_long_history_workload_checks_search_results():
 
 
 def test_short_stability_run():
-    result = run(200, 1, 3, 1)
+    result = run(200, 1, 3, 1, disk_mib_s=4)
+    assert result["competing_db"]["payload_mib"] >= 1
+    assert result["publications_per_minute"] > 0
     assert result["verified"]
     assert result["publications"] >= 1
     assert result["writes"]["count"] >= 3

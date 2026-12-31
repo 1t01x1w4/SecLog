@@ -69,6 +69,10 @@ def test_upgrade_backfills_existing_tasks_and_counts(tmp_path):
     try:
         with transaction(engine) as db:
             assert history_counts(db, 1)["entry_count"] == 1
+            for term in ("旧", "记录", "目标", "历"):
+                assert (
+                    history.search_entries(db, 1, history.Search(q=term))["total"] == 1
+                )
             assert (
                 history.search_entries(db, 1, history.Search(q="历史目标"))["total"]
                 == 1
@@ -94,6 +98,13 @@ def test_index_matches_scan_for_literal_text_and_cursors(notes, monkeypatch):
                 "🧑‍💻",
                 "后续内容",
                 "百分",
+                "百",
+                "录",
+                "登录",
+                "员甲",
+                "后续",
+                "甲乙",
+                "比%",
                 "%",
                 '登录"核验"',
                 "值班员甲",
@@ -118,6 +129,54 @@ def test_index_matches_scan_for_literal_text_and_cursors(notes, monkeypatch):
         assert indexed == [history.search_entries(db, 1, q) for q in queries]
 
 
+def test_short_han_postings_are_case_scoped_and_match_page_scans(notes, monkeypatch):
+    with transaction(notes.app.state.engine, True) as db:
+        db.run("UPDATE case_entries SET content='响应𠀀' WHERE id%3=0")
+        db.run("UPDATE case_entries SET content='响应𠀀' WHERE case_id=2")
+        db.run(
+            "UPDATE case_entries SET content='响', task=? WHERE id=5",
+            (json.dumps({"target": "应", "owner": "人"}),),
+        )
+        assert (
+            db.run("""SELECT count(*) FROM entry_han
+            WHERE entry_han MATCH '1x响应'""").scalar()
+            == 33
+        )
+        assert (
+            db.run("""SELECT count(*) FROM entry_han
+            WHERE entry_han MATCH '2x响应'""").scalar()
+            == 1
+        )
+        for term in ("应", "响应", "𠀀", "应𠀀"):
+            search = history.Search(q=term)
+            assert "entry_han" in history.conditions(db, 1, "demo", search).table
+            for cursor in ({"before": 65}, {"after": 48}, {"locate": 21}):
+                query = history.Search(
+                    q=term, size=4, through=93, kind="结论", **cursor
+                )
+                actual = history.search_entries(db, 1, query)
+                with monkeypatch.context() as patch:
+                    patch.setattr(history, "has_index", lambda db: False)
+                    assert actual == history.search_entries(db, 1, query)
+        assert history.search_entries(db, 1, history.Search(q="应人"))["total"] == 0
+
+
+def test_frequent_short_terms_count_each_matching_note_once(notes, monkeypatch):
+    with transaction(notes.app.state.engine, True) as db:
+        db.run("UPDATE case_entries SET content='核对核对' WHERE case_id IN (1,2)")
+        for term in ("核", "核对"):
+            for args in ({}, {"locate": 45}, {"kind": "笔记"}, {"through": 73}):
+                query = history.Search(q=term, **args)
+                selection = history.conditions(db, 1, "demo", query)
+                assert bool(selection.exact_posting) == (
+                    "kind" not in args and "through" not in args
+                )
+                actual = history.search_entries(db, 1, query)
+                with monkeypatch.context() as patch:
+                    patch.setattr(history, "has_index", lambda db: False)
+                    assert actual == history.search_entries(db, 1, query)
+
+
 def test_dense_term_switches_to_exact_case_scan(notes):
     with transaction(notes.app.state.engine) as db:
         assert history.dense_term(db, 1, "alpha")
@@ -135,9 +194,10 @@ def test_dense_term_switches_to_exact_case_scan(notes):
         assert older["items"][-1]["id"] == page["items"][0]["id"] - 1
 
 
-def test_index_and_counts_follow_moves_deletes_and_rollback(notes):
+@pytest.mark.parametrize("term", ["次", "一次", "一次性"])
+def test_index_and_counts_follow_moves_deletes_and_rollback(notes, term):
     engine = notes.app.state.engine
-    query = history.Search(q="一次性")
+    query = history.Search(q=term)
     with transaction(engine, True) as db:
         db.run("UPDATE case_entries SET content='一次性记录' WHERE id=2")
         assert history.search_entries(db, 1, query)["total"] == 1

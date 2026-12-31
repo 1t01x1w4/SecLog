@@ -1,9 +1,10 @@
 """Static offline volumes. Only the current page and ZIP directory stay in memory."""
 
 from itertools import islice
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from .cases import case_alerts, case_entries, history_counts
+from .transfer import CHUNK_BYTES
 
 PAGE_SIZE = 500
 DIRECTORY_SIZE = 50
@@ -86,14 +87,18 @@ def volumes(db, template, context):
             raise ValueError("Unexpected report rows")
 
 
-def bundle(db, template, context, encode):
+def bundle(pages, encode, overview=None):
     sink = Sink()
     with ZipFile(sink, "w", compression=ZIP_DEFLATED, compresslevel=3) as archive:
-        for name, tokens in volumes(db, template, context):
+        if overview:
+            archive.writestr("overview.txt", overview, compress_type=ZIP_STORED)
+            yield sink.drain()
+        for name, tokens in pages:
             with archive.open(name, "w") as dest:
                 for block in encode(tokens):
                     dest.write(block)
-                    if sink.buffer:
+                    if len(sink.buffer) >= CHUNK_BYTES:
                         yield sink.drain()
-            yield sink.drain()
+            if len(sink.buffer) >= CHUNK_BYTES:
+                yield sink.drain()
     yield sink.drain()
